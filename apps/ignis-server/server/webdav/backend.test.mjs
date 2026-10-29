@@ -226,6 +226,71 @@ describe("WebdavBackend reads", () => {
   });
 });
 
+describe("WebdavBackend conditional AI writes", () => {
+  async function withDav(test) {
+    let body = 'original';
+    let etag = '"version-1"';
+    const calls = [];
+    const server = http.createServer(async (req, res) => {
+      calls.push({ method: req.method, headers: req.headers });
+      if (req.method === 'GET') {
+        res.writeHead(200, etag ? { ETag: etag } : {}).end(body);
+        return;
+      }
+      if (req.method === 'PUT') {
+        const chunks = [];
+        for await (const chunk of req) chunks.push(chunk);
+        if (req.headers['if-none-match'] === '*' || req.headers['if-match'] !== etag) {
+          res.writeHead(412).end();
+          return;
+        }
+        body = Buffer.concat(chunks).toString('utf8');
+        etag = '"version-2"';
+        res.writeHead(204).end();
+        return;
+      }
+      res.writeHead(405).end();
+    });
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    const dav = new WebdavBackend(`http://127.0.0.1:${server.address().port}/dav/`);
+    try { await test({ dav, calls, setTag: value => { etag = value; } }); }
+    finally { await new Promise(resolve => server.close(resolve)); }
+  }
+  it('returns body and ETag from one bounded GET, then sends If-Match', async () => {
+    await withDav(async ({ dav, calls }) => {
+      expect(await dav.readVersioned('a.md')).toEqual({ content: 'original', etag: '"version-1"' });
+      await dav.conditionalWrite('a.md', 'updated', { etag: '"version-1"' });
+      expect(calls[1].headers['if-match']).toBe('"version-1"');
+      expect(await dav.readVersioned('a.md')).toEqual({ content: 'updated', etag: '"version-2"' });
+      await expect(dav.conditionalWrite('a.md', 'stale', { etag: '"version-1"' })).rejects.toMatchObject({ code: 'EPRECONDITION' });
+    });
+  });
+  it('sends If-None-Match for creation and reports existing target conflicts', async () => {
+    await withDav(async ({ dav, calls }) => {
+      await expect(dav.conditionalWrite('a.md', 'new', { create: true })).rejects.toMatchObject({ code: 'EPRECONDITION' });
+      expect(calls[0].headers['if-none-match']).toBe('*');
+      expect(calls[0].headers['if-match']).toBeUndefined();
+    });
+  });
+  it('reads missing/weak tags but rejects unsafe writes before making a request', async () => {
+    await withDav(async ({ dav, calls, setTag }) => {
+      setTag(null);
+      expect((await dav.readVersioned('a.md')).etag).toBeNull();
+      setTag('W/"weak"');
+      expect((await dav.readVersioned('a.md')).etag).toBe('W/"weak"');
+      for (const etag of [undefined, 'W/"weak"', '*', '"bad\r\ntag"']) {
+        await expect(dav.conditionalWrite('a.md', 'unsafe', { etag })).rejects.toMatchObject({ code: 'UNSUPPORTED' });
+      }
+      expect(calls).toHaveLength(2);
+    });
+  });
+  it('bounds the actual downloaded bytes', async () => {
+    await withDav(async ({ dav }) => {
+      await expect(dav.readVersioned('a.md', { maxBytes: 2 })).rejects.toThrow();
+    });
+  });
+});
+
 describe("WebdavBackend streaming", () => {
   it("forwards Range and returns 206 with the requested slice", async () => {
     const { status, headers, stream } = await backend.openReadStream("图 片/pic.png", {

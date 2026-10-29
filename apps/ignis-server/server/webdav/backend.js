@@ -235,6 +235,28 @@ class WebdavBackend {
     return res.body;
   }
 
+  // A single bounded GET binds the content to its HTTP entity tag. Weak or
+  // absent tags remain readable, but must never be used for guarded updates.
+  async readVersioned(rel, { maxBytes = 1024 * 1024 } = {}) {
+    const res = await request("GET", this.urlFor(rel), {
+      headers: this.headers(), timeout: this.timeout, insecure: this.insecure, maxBytes,
+    });
+    if (res.status !== 200) throw mapError(res.status, "readVersioned");
+    return { content: res.body.toString("utf8"), etag: res.headers.etag || null };
+  }
+
+  async conditionalWrite(rel, data, { etag, create = false } = {}) {
+    if (!create && (typeof etag !== "string" || !/^"[\x21\x23-\x7e\x80-\xff]*"$/.test(etag))) {
+      throw Object.assign(new Error("A strong WebDAV ETag is required for safe writes"), { code: "UNSUPPORTED" });
+    }
+    const res = await request("PUT", this.urlFor(rel), {
+      headers: this.headers({ "Content-Type": "text/markdown; charset=utf-8",
+        ...(create ? { "If-None-Match": "*" } : { "If-Match": etag }) }),
+      body: Buffer.from(data, "utf8"), timeout: this.timeout, insecure: this.insecure,
+    });
+    if (![200, 201, 204].includes(res.status)) throw mapError(res.status, "conditionalWrite");
+  }
+
   async access(rel) {
     await this.stat(rel);
   }

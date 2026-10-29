@@ -20,6 +20,7 @@ import { initInsecureApiNotice } from "./notices/insecure-api-notice.js";
 import { initProxyBlockNotice } from "./notices/proxy-block-notice.js";
 import { initWriteGiveupNotice } from "./notices/write-giveup-notice.js";
 import { initImageRetry } from "./image-retry.js";
+import { initWechatImages } from "./wechat-images.js";
 import { installReadingLock } from "./reading-lock.js";
 
 class IgnisBridgePlugin extends Plugin {
@@ -41,6 +42,7 @@ class IgnisBridgePlugin extends Plugin {
     this._insecureApiUnsub = initInsecureApiNotice();
     this._proxyBlockUnsub = initProxyBlockNotice(this.app);
     this._imageRetryUnsub = initImageRetry();
+    this._wechatImagesUnsub = initWechatImages();
 
     const flags = window.__ignis.flags || {};
 
@@ -96,6 +98,10 @@ class IgnisBridgePlugin extends Plugin {
 
     if (this._imageRetryUnsub) {
       this._imageRetryUnsub();
+    }
+
+    if (this._wechatImagesUnsub) {
+      this._wechatImagesUnsub();
     }
 
     if (this._pluginTogglesUnsub) {

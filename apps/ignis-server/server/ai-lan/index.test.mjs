@@ -78,6 +78,75 @@ afterEach(async () => {
 });
 
 describe("AI-LAN service", () => {
+  it("resolves omitted vaultId without expanding owner access", async () => {
+    const ctx = setup();
+    const { createServiceVaults } = require('../service-vaults');
+    const config = { dataRoot: path.join(ctx.root, 'data'), vaults: { main: ctx.vault, denied: ctx.vault }, getVaultPath: () => ctx.vault };
+    const defaults = createServiceVaults(config);
+    defaults.update({ action: 'active', vault: 'main' });
+    const service = createAiLanService({ config, serviceVaults: defaults, bootstrapCache: ctx.cache, writeCoalescer: ctx.writeCoalescer });
+    services.push(service);
+    service.setAccess({ vaultIds: ['main'], allowWrite: true });
+    const activeCtx = { ...ctx, service };
+    const { status, cert } = await start(activeCtx);
+    const token = await pair(activeCtx, status.port, cert, service.createPairing().pairingCode);
+    fs.writeFileSync(path.join(ctx.vault, 'default.md'), 'selected default');
+    const call = params => request(status.port, cert, '/rpc', { body: { method: 'read', params }, token });
+    expect(service.status().defaultVault).toBe('main');
+    expect((await call({ path: 'default.md' })).body.result.content).toBe('selected default');
+    expect((await call({ vaultId: 'denied', path: 'default.md' })).status).toBe(403);
+    defaults.update({ action: 'active', vault: 'denied' });
+    expect(service.status().defaultVault).toBe('');
+    expect((await call({ path: 'default.md' })).status).toBe(404);
+    defaults.update({ action: 'set', kind: 'ai', vault: 'main' }, ['main']);
+    expect((await call({ path: 'default.md' })).status).toBe(200);
+    service.setAccess({ vaultIds: [], allowWrite: false });
+    expect(service.status().defaultVault).toBe('');
+    expect((await call({ path: 'default.md' })).status).toBe(404);
+    expect(service.status().access.vaultIds).toEqual([]);
+  });
+
+  it('dispatches the authorized WebDAV default and rejects its stale placeholder after unmount', async () => {
+    const ctx = setup();
+    const registry = require('../webdav/registry');
+    fs.mkdirSync(path.join(ctx.root, 'data'), { recursive: true });
+    fs.writeFileSync(path.join(ctx.root, 'data', 'remote-vaults.json'), JSON.stringify({ vaults: [{ id: 'Remote', url: 'https://example.invalid/dav/' }] }));
+    registry.load({ vaultRoot: path.join(ctx.root, 'mounts'), dataRoot: path.join(ctx.root, 'data') });
+    try {
+      const mount = registry.list()[0];
+      const config = { dataRoot: path.join(ctx.root, 'data'), vaults: { Remote: mount.dir }, getVaultPath: id => id === 'Remote' ? mount.dir : null };
+      const backend = registry.backendForVaultId('Remote');
+      backend.stat = async () => ({ size: 11, mtimeMs: 1, isFile: () => true });
+      backend.readVersioned = async () => ({ content: 'remote note', etag: '"v1"' });
+      const conditionalWrite = vi.fn(async () => {});
+      backend.conditionalWrite = conditionalWrite;
+      const defaults = require('../service-vaults').createServiceVaults(config);
+      defaults.update({ action: 'active', vault: 'Remote' });
+      const service = createAiLanService({ config, serviceVaults: defaults, bootstrapCache: ctx.cache, writeCoalescer: ctx.writeCoalescer });
+      services.push(service);
+      service.setAccess({ vaultIds: ['Remote'], allowWrite: true });
+      const remoteCtx = { ...ctx, service };
+      const { status, cert } = await start(remoteCtx);
+      const token = await pair(remoteCtx, status.port, cert, service.createPairing().pairingCode);
+      const call = (method, params) => request(status.port, cert, '/rpc', { body: { method, params }, token });
+      const result = await call('read', { path: 'note.md' });
+      expect(result.status).toBe(200);
+      expect(result.body.result.content).toBe('remote note');
+      const edited = await call('edit', { path: 'note.md', content: 'updated', expectedRevision: result.body.result.revision });
+      expect(edited.status).toBe(200);
+      expect(conditionalWrite).toHaveBeenCalledWith('note.md', 'updated', { etag: '"v1"', create: false });
+      expect((await call('inspect', { path: 'note.md' })).status).toBe(422);
+      // A local file under an old mount is never an acceptable fallback.
+      fs.writeFileSync(path.join(mount.dir, 'note.md'), 'must not read placeholder');
+      registry.unmount('Remote');
+      const stale = await call('read', { vaultId: 'Remote', path: 'note.md' });
+      expect(stale.status).toBeGreaterThanOrEqual(400);
+      expect(JSON.stringify(stale.body)).not.toContain('must not read placeholder');
+    } finally {
+      registry.load({ vaultRoot: path.join(ctx.root, 'unused'), dataRoot: path.join(ctx.root, 'empty') });
+    }
+  });
+
   it("uses pinned HTTPS, exchanges a pairing code and authenticates RPC without Origin", async () => {
     const ctx = setup();
     const { status, cert } = await start(ctx);

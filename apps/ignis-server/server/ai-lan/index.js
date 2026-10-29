@@ -82,8 +82,13 @@ function createAiLanService(options = {}) {
   const deviceFile = path.join(dataDir, "device-id");
   const clientsFile = path.join(dataDir, "clients.json");
   const access = createAccessPolicy(dataDir, () => config.vaults || {});
+  const serviceVaults = options.serviceVaults || require('../service-vaults').createServiceVaults(config);
   const backups = createBackupStore(dataDir);
   const queries = createQueries({ scan: scanNotes, read, parseNote });
+  const remoteRegistry = require('../webdav/registry');
+  const remoteTools = require('./remote-vault').createRemoteVaultTools({
+    registry: remoteRegistry, access, assertSession, assertOpen, backups, cache
+  });
 
   let deviceId;
   let clients = [];
@@ -123,7 +128,8 @@ function createAiLanService(options = {}) {
       discoveryAvailable,
       discoveryError,
       access: access.status(),
-      availableVaults: Object.keys(config.vaults || {}).map(id => ({ id })),
+      defaultVault: serviceVaults.resolve('ai', access.status().vaultIds),
+      availableVaults: serviceVaults.status(access.status().vaultIds).availableVaults,
     };
   }
 
@@ -234,6 +240,8 @@ function createAiLanService(options = {}) {
     if (!access.allows(vaultId)) throw error('FORBIDDEN', 'Obsidian vault is not authorized by the phone owner');
     const root = config.getVaultPath(vaultId);
     if (!root) throw error("NOT_FOUND", "Vault not found");
+    // Tombstones reject stale remote roots instead of reading placeholders.
+    if (remoteRegistry.backendForPath(root)) throw error('UNAVAILABLE', 'Remote vault requires asynchronous access');
     const resolvedRoot = fs.realpathSync(root);
     const privateRoot = path.resolve(dataDir);
     if (privateRoot === resolvedRoot || privateRoot.startsWith(resolvedRoot + path.sep)) throw error('FORBIDDEN', 'Private AI storage must be outside the vault');
@@ -469,6 +477,15 @@ function createAiLanService(options = {}) {
 
   async function rpc(method, params, tokenHash, generation) {
     requireObject(params);
+    if (method !== 'vaults' && params.vaultId === undefined) {
+      const vaultId = serviceVaults.resolve('ai', access.status().vaultIds);
+      if (!vaultId) throw error('NOT_FOUND', 'No authorized default vault; activate an authorized vault or select an AI default');
+      params = { ...params, vaultId };
+    }
+    if (method !== 'vaults' && remoteRegistry.backendForVaultId(params.vaultId)) {
+      // Remote tools never read or write the local placeholder directory.
+      return remoteTools.dispatch(method, params, tokenHash, generation);
+    }
     switch (method) {
       case "vaults":
         return Object.keys(config.vaults || {}).filter((id) => access.allows(id) && config.getVaultPath(id)).map((id) => ({ id, type: 'obsidian-vault', readOnly: !access.allows(id, true) }));
@@ -572,8 +589,8 @@ function createAiLanService(options = {}) {
       const result = await rpc(body.method, body.params || {}, tokenHash, generation);
       return send(res, 200, { result });
     } catch (err) {
-      const codes = { BAD_REQUEST: 400, NOT_FOUND: 404, FORBIDDEN: 403, UNAUTHORIZED: 401, INVALID_PAIRING: 401, PAIRING_EXPIRED: 410, RATE_LIMITED: 429, PAYLOAD_TOO_LARGE: 413, LIMIT_EXCEEDED: 413, CONFLICT: 409, METHOD_NOT_FOUND: 404, UNAVAILABLE: 503 };
-      return send(res, codes[err.code] || 500, { error: { code: err.code || "INTERNAL", message: codes[err.code] ? err.message : "Internal server error" } });
+      const codes = { BAD_REQUEST: 400, NOT_FOUND: 404, FORBIDDEN: 403, UNAUTHORIZED: 401, INVALID_PAIRING: 401, PAIRING_EXPIRED: 410, RATE_LIMITED: 429, PAYLOAD_TOO_LARGE: 413, LIMIT_EXCEEDED: 413, CONFLICT: 409, UNSUPPORTED: 422, METHOD_NOT_FOUND: 404, UNAVAILABLE: 503 };
+      return send(res, codes[err.code] || 500, { error: { code: err.code || "INTERNAL", message: codes[err.code] ? err.message : "Internal server error", ...(err.committed === true ? { committed: true } : {}) } });
     }
   }
 

@@ -1,11 +1,11 @@
 // Native-shell management only. The AI listener is separate from the web app.
 const { createAiLanService } = require("./ai-lan");
 
-function setupAiLan(app, config, serviceOverride) {
-  const service = serviceOverride || createAiLanService({ config });
+function setupAiLan(app, config, serviceOverride, serviceVaults) {
+  const service = serviceOverride || createAiLanService({ config, serviceVaults });
   function localOnly(req, res, next) {
     const ip = req.socket.remoteAddress;
-    if (req.headers.origin || !["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(ip)) {
+    if (req.headers.origin !== undefined || !["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(ip)) {
       return res.status(403).json({ error: "Native local management only" });
     }
     res.setHeader("Cache-Control", "no-store");

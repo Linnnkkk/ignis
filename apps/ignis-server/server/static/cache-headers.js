@@ -1,6 +1,16 @@
 // Cache policy for static assets.
 // Versioned requests (carrying a ?v cache-buster) are immutable for a year; unversioned requests keep a short cache and revalidate via ETag.
 
+const fs = require("fs");
+const { createHash } = require("crypto");
+
+// Fork builds may share a semver while their bytes differ. Hash the deployed
+// asset so immutable caches never pin a previous bundle across those builds.
+function contentVersionedSrc(src, version, assetPath) {
+  const digest = createHash("sha256").update(fs.readFileSync(assetPath)).digest("hex");
+  return versionedSrc(src, `${version}-${digest}`);
+}
+
 const IMMUTABLE = "public, max-age=31536000, immutable";
 const SHORT = "public, max-age=300";
 
@@ -27,4 +37,4 @@ function cacheControlFor(reqPath, hasVersion) {
   return hasVersion ? IMMUTABLE : SHORT;
 }
 
-module.exports = { versionedSrc, cacheControlFor };
+module.exports = { versionedSrc, contentVersionedSrc, cacheControlFor };

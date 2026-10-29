@@ -24,6 +24,7 @@ describe("native AI management boundary", () => {
     try {
       const denied = await fetch(base, { headers: { Origin: "http://localhost" } });
       expect(denied.status).toBe(403);
+      expect((await fetch(base, { headers: { Origin: "" } })).status).toBe(403);
       const state = await fetch(base);
       expect(state.headers.get("cache-control")).toBe("no-store");
       expect(await state.json()).toEqual({ running: false });

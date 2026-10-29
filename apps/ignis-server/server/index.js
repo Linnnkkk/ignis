@@ -43,6 +43,8 @@ const ANSI_GREEN = "\x1b[32m";
 const ANSI_RESET = "\x1b[0m";
 
 const app = express();
+const { createServiceVaults, setupServiceVaults, redirectServiceVault } = require("./service-vaults");
+const serviceVaults = createServiceVaults(config);
 
 // Reject oversized requests by Content-Length before parsing.
 app.use((req, res, next) => {
@@ -287,7 +289,7 @@ app.use("/vault-files", (req, res, next) => {
   express.static(vaultPath)(req, res, next);
 });
 
-app.get(["/", "/index.html"], (req, res) => {
+app.get(["/", "/index.html"], redirectServiceVault(serviceVaults), (req, res) => {
   res.set("Content-Type", "text/html; charset=utf-8");
   res.set("Cache-Control", "no-cache");
   res.send(buildIndexHtml());
@@ -373,7 +375,8 @@ vaultLifecycle.setWss(wss);
 
 // 伺服器模式：动态 serverB（0.0.0.0 + Digest）管理 API（仅回环，ArkTS 壳层调用）
 require("./lan-share").setupLanShare(app, wss);
-const aiLanService = require("./ai-lan-admin").setupAiLan(app, config);
+const aiLanService = require("./ai-lan-admin").setupAiLan(app, config, undefined, serviceVaults);
+setupServiceVaults(app, serviceVaults, () => aiLanService.status().access.vaultIds);
 
 const metadataChannel = createMetadataChannel(wss);
 

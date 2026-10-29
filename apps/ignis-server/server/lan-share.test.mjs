@@ -56,6 +56,11 @@ afterAll(async () => {
 });
 
 describe("lan-share TLS", () => {
+  it("rejects browser Origin on native management", async () => {
+    const response = await fetch(`http://127.0.0.1:${mainPort}/api/admin/lan-share`, { headers: { Origin: "" } });
+    expect(response.status).toBe(403);
+  });
+
   it("serves https + wss with a stable pinned self-signed cert, then switches back to http", async () => {
     const on = await api("POST", { action: "enable", user: "u", pass: "pass1", tls: true, ips: ["127.0.0.1"] });
     expect(on.code).toBe(200);

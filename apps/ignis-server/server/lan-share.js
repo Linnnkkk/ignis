@@ -123,8 +123,8 @@ function disable() {
 }
 
 function loopbackOnly(req, res, next) {
-  const ip = req.ip || "";
-  if (ip === "127.0.0.1" || ip === "::1" || ip === "::ffff:127.0.0.1") {
+  const ip = req.socket.remoteAddress;
+  if (req.headers.origin === undefined && (ip === "127.0.0.1" || ip === "::1" || ip === "::ffff:127.0.0.1")) {
     return next();
   }
   return res.status(403).send("403 loopback only");

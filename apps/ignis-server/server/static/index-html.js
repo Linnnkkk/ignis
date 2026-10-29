@@ -2,7 +2,7 @@ const fs = require("fs");
 const path = require("path");
 const config = require("../config");
 const { getVersion } = require("../version");
-const { versionedSrc } = require("./cache-headers");
+const { versionedSrc, contentVersionedSrc } = require("./cache-headers");
 const { getObsidianTerms } = require("./obsidian-terms");
 
 let cachedHtml = null;
@@ -39,8 +39,15 @@ function buildIndexHtml() {
   let html = fs.readFileSync(templatePath, "utf-8");
 
   html = html.replace("__OBSIDIAN_TERMS__", scriptJson(getObsidianTerms()));
-  html = html.replace("__IGNIS_UI_SRC__", `ignis-ui.js?v=${version}`);
-  html = html.replace("__SHIM_LOADER_SRC__", `shim-loader.js?v=${version}`);
+  // Same deployed paths as index.js's express.static mounts; __dirname can be
+  // server/static in source or server in the embedded single-file bundle.
+  const repoRoot = path.join(__dirname, "..", "..", "..");
+  const assetRoot = fs.existsSync(path.join(repoRoot, "packages", "shim", "dist", "shim-loader.js"))
+    ? repoRoot : path.join(repoRoot, "..");
+  html = html.replace("__IGNIS_UI_SRC__", contentVersionedSrc("ignis-ui.js", version,
+    path.join(assetRoot, "packages", "ui", "dist", "ignis-ui.js")));
+  html = html.replace("__SHIM_LOADER_SRC__", contentVersionedSrc("shim-loader.js", version,
+    path.join(assetRoot, "packages", "shim", "dist", "shim-loader.js")));
   html = html.replace(
     "__APP_CSS_SRC__",
     versionedSrc("app.css", obsidianVersion),
