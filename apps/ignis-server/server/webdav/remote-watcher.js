@@ -11,7 +11,10 @@
 
 const { watcher } = require("@ignis/server-core");
 
-const DEFAULT_INTERVAL_MS = 15000;
+// Remote vaults have no push channel, so this interval is the worst-case delay
+// before an external edit shows up. One poll is a single PROPFIND round-trip
+// (~120ms for 1064 entries), so a few seconds stays cheap while feeling live.
+const DEFAULT_INTERVAL_MS = 5000;
 const MIN_INTERVAL_MS = 3000;
 // A mass change (branch switch, bulk import) would otherwise flood the socket.
 const MAX_EVENTS_PER_POLL = 200;
@@ -40,26 +43,30 @@ function diff(previous, next) {
   for (const [rel, meta] of next) {
     const before = previous.get(rel);
 
+    // Always emit a complete stat block: the client only records a file when
+    // the timestamps arrive nested here, and a directory needs a real mtime.
+    const stat = {
+      size: meta.size || 0,
+      mtime: meta.mtime || 0,
+      ctime: meta.ctime || meta.mtime || 0,
+    };
     if (before === undefined) {
-      events.push({
-        type: "created",
-        path: rel,
-        size: meta.size,
-        mtime: meta.mtime,
-        ctime: meta.ctime,
-      });
+      events.push({ type: meta.type === 'directory' ? 'folder-created' : 'created', path: rel, stat });
+      continue;
+    }
+    if (before.type !== meta.type) {
+      events.push({ type: 'deleted', path: rel });
+      events.push({ type: meta.type === 'directory' ? 'folder-created' : 'created', path: rel, stat });
       continue;
     }
 
     // Size and mtime are the same signals the ETag scheme uses; if either
     // moved, the file changed.
-    if (before.type !== meta.type || before.size !== meta.size || before.mtime !== meta.mtime) {
+    if (before.size !== meta.size || before.mtime !== meta.mtime) {
       events.push({
-        type: "modified",
+        type: meta.type === 'directory' ? 'folder-created' : 'modified',
         path: rel,
-        size: meta.size,
-        mtime: meta.mtime,
-        ctime: meta.ctime,
+        stat,
       });
     }
   }
@@ -114,6 +121,30 @@ async function pollOnce(vaultId, entry) {
   return { events: emitted, remaining: changes.length - emitted };
 }
 
+// Serialized on-demand poll: the poll timer and the write routes share it so two
+// listTree runs never overlap and a route-triggered refresh is not lost.
+async function refresh(vaultId) {
+  const entry = pollers.get(vaultId);
+
+  if (!entry || entry.stopped) {
+    return { skipped: true, events: 0 };
+  }
+
+  if (entry.refreshTask) {
+    return entry.refreshTask;
+  }
+
+  entry.running = true;
+  entry.refreshTask = pollOnce(vaultId, entry)
+    .catch(() => ({ events: 0 }))
+    .finally(() => {
+      entry.running = false;
+      entry.refreshTask = null;
+    });
+
+  return entry.refreshTask;
+}
+
 async function start(vaultId, backend, options = {}) {
   if (pollers.has(vaultId)) {
     return pollers.get(vaultId);
@@ -125,7 +156,7 @@ async function start(vaultId, backend, options = {}) {
   );
 
   // Register before the initial network await so disable can cancel startup.
-  const entry = { backend, snapshot: null, intervalMs, timer: null, running: false, stopped: false };
+  const entry = { backend, snapshot: null, intervalMs, timer: null, running: false, refreshTask: null, stopped: false };
   pollers.set(vaultId, entry);
   let snapshot = null;
 
@@ -144,16 +175,10 @@ async function start(vaultId, backend, options = {}) {
   entry.snapshot = snapshot;
 
   entry.timer = setInterval(() => {
-    if (entry.running) {
+    if (entry.refreshTask) {
       return; // a slow poll must not stack up
     }
-
-    entry.running = true;
-    pollOnce(vaultId, entry)
-      .catch(() => {})
-      .finally(() => {
-        entry.running = false;
-      });
+    refresh(vaultId).catch(() => {});
   }, intervalMs);
 
   if (typeof entry.timer.unref === "function") {
@@ -187,6 +212,7 @@ function stopAll() {
 
 module.exports = {
   start,
+  refresh,
   stop,
   stopAll,
   diff,

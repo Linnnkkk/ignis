@@ -70,7 +70,7 @@ describe("remote WebDAV change polling", () => {
   it("detects a type change even if size and mtime are unchanged", () => {
     const previous = new Map([["path", { type: "file", size: 0, mtime: 0 }]]);
     const next = new Map([["path", { type: "directory", size: 0, mtime: 0 }]]);
-    expect(diff(previous, next)).toMatchObject([{ type: "modified", path: "path" }]);
+    expect(diff(previous, next)).toMatchObject([{ type: "deleted" }, { type: "folder-created" }]);
   });
 });
 

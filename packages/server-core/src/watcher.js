@@ -97,7 +97,42 @@ function notifyRebuild(vaultId) {
 }
 
 function isDead(entry) {
+  // A polled vault has no chokidar instance to probe, and its liveness is the
+  // poller's business, so it is never treated as dead here.
+  if (entry.polled) {
+    return false;
+  }
+
   return entry.ready && countTrackedPaths(entry.watcher.getWatched()) === 0;
+}
+
+// A WebDAV vault has no inotify source: its changes come from a poller. It still
+// needs a listener registry, otherwise addListener/hasListeners find no entry and
+// every poll reports "nobody listening" and is skipped, so nothing ever updates.
+function registerPolled(vaultId, vaultPath) {
+  const existing = vaultWatchers.get(vaultId);
+
+  if (existing) {
+    cancelIdleStop(existing);
+
+    return existing;
+  }
+
+  const entry = {
+    watcher: null,
+    polled: true,
+    listeners: new Set(),
+    vaultPath,
+    idleTimer: null,
+    ready: true,
+    errorCount: 0,
+    firstError: null,
+    enospc: false,
+  };
+
+  vaultWatchers.set(vaultId, entry);
+
+  return entry;
 }
 
 function startWatching(vaultId, vaultPath) {
@@ -250,6 +285,10 @@ function stopWatching(vaultId) {
   vaultWatchers.delete(vaultId);
   console.log(`[watcher] Stopped watching vault: ${vaultId}`);
 
+  if (!entry.watcher) {
+    return;
+  }
+
   return entry.watcher.close().catch((e) => {
     console.error(`[watcher] Close failed on vault "${vaultId}":`, e.message);
   });
@@ -379,6 +418,7 @@ module.exports = {
   configure,
   emitEvent,
   hasListeners,
+  registerPolled,
   startWatching,
   stopWatching,
   stopAll,
