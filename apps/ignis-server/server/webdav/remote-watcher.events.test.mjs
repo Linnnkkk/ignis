@@ -82,3 +82,40 @@ describe("remote refresh after a write", () => {
     expect(await refresh("s")).toMatchObject({ skipped: true });
   });
 });
+
+describe("a confirmed delete outranks a stale server listing", () => {
+  it("never resurrects a tombstoned path even when the listing still reports it", async () => {
+    vi.spyOn(watcher, "hasListeners").mockReturnValue(true);
+    const emit = vi.spyOn(watcher, "emitEvent").mockReturnValue(true);
+    // Alist keeps returning the deleted file in listings for minutes.
+    const entry = {
+      snapshot: new Map([["keep.md", { type: "file", size: 1, mtime: 1, ctime: 1 }]]),
+      backend: { listTree: async () => ({ tree: {
+        "keep.md": { type: "file", size: 1, mtime: 1, ctime: 1 },
+        "gone.md": { type: "file", size: 5, mtime: 5, ctime: 5 },
+      } }) },
+    };
+    require("./remote-watcher.js").markDeleted("tomb", ["gone.md"]);
+    const result = await pollOnce("tomb", entry);
+    expect(result.events).toBe(0);
+    expect(emit).not.toHaveBeenCalled();
+    expect(entry.snapshot.has("gone.md")).toBe(false);
+    // Second poll: baseline is consistent, still nothing.
+    expect((await pollOnce("tomb", entry)).events).toBe(0);
+  });
+
+  it("still reports an unrelated change while a tombstone is active", async () => {
+    vi.spyOn(watcher, "hasListeners").mockReturnValue(true);
+    const emit = vi.spyOn(watcher, "emitEvent").mockReturnValue(true);
+    const entry = {
+      snapshot: new Map([["keep.md", { type: "file", size: 1, mtime: 1, ctime: 1 }]]),
+      backend: { listTree: async () => ({ tree: {
+        "keep.md": { type: "file", size: 2, mtime: 2, ctime: 2 },
+        "gone.md": { type: "file", size: 5, mtime: 5, ctime: 5 },
+      } }) },
+    };
+    require("./remote-watcher.js").markDeleted("tomb2", ["gone.md"]);
+    expect((await pollOnce("tomb2", entry)).events).toBe(1);
+    expect(emit.mock.calls.map((c) => [c[1].type, c[1].path])).toEqual([["modified", "keep.md"]]);
+  });
+});

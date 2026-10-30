@@ -16,12 +16,42 @@ const { watcher } = require("@ignis/server-core");
 // each), so a short interval multiplies requests against the DAV server and
 // risks throttling; keep the upstream default and let VITREUS_WEBDAV_POLL_MS
 // opt into something faster on a small vault.
-const DEFAULT_INTERVAL_MS = 15000;
+// A ready server answer costs one request (Depth: infinity); a server that
+// refuses it must crawl every directory instead, so the same 5s interval would
+// mean hundreds of requests. The interval follows the measured listing cost.
+const DEFAULT_INTERVAL_MS = 5000;
+const CRAWL_INTERVAL_MS = 15000;
+const CRAWL_COST_MS = 800;
 const MIN_INTERVAL_MS = 3000;
 // A mass change (branch switch, bulk import) would otherwise flood the socket.
 const MAX_EVENTS_PER_POLL = 200;
 
 const pollers = new Map(); // vaultId -> { timer, snapshot, backend, intervalMs }
+
+// Paths this server confirmed deleted, but the remote listing may still report.
+// A poll must not resurrect them; only a direct stat that finds the file may.
+const TOMBSTONE_MS = 10 * 60 * 1000;
+const tombstones = new Map(); // vaultId -> Map<path, expiresAt>
+
+function markDeleted(vaultId, relPaths) {
+  let marks = tombstones.get(vaultId);
+  if (!marks) { marks = new Map(); tombstones.set(vaultId, marks); }
+  const until = Date.now() + TOMBSTONE_MS;
+  for (const rel of relPaths) marks.set(rel, until);
+}
+
+function isTombstoned(vaultId, rel) {
+  const marks = tombstones.get(vaultId);
+  if (!marks) return false;
+  const until = marks.get(rel);
+  if (until === undefined) return false;
+  if (until <= Date.now()) { marks.delete(rel); return false; }
+  return true;
+}
+
+function clearTombstone(vaultId, rel) {
+  tombstones.get(vaultId)?.delete(rel);
+}
 
 function snapshotOf(tree) {
   const map = new Map();
@@ -88,9 +118,11 @@ async function pollOnce(vaultId, entry) {
   }
 
   let listed;
+  const startedAt = Date.now();
 
   try {
     listed = await entry.backend.listTree();
+    entry.lastCostMs = Date.now() - startedAt;
     if (listed.stats?.truncated) throw new Error("WebDAV 目录扫描被截断");
   } catch (e) {
     // A transient network failure must not reset the baseline, or the next
@@ -108,7 +140,23 @@ async function pollOnce(vaultId, entry) {
     entry.snapshot = next;
     return { events: 0, seeded: true };
   }
-  const changes = diff(entry.snapshot, next);
+  let changes = diff(entry.snapshot, next);
+
+  // A confirmed delete outranks the listing. Some servers (Alist) keep
+  // answering both the directory listing AND a direct stat for a file they have
+  // already deleted, so there is no probe to trust: within the tombstone window
+  // the path simply stays deleted.
+  if (tombstones.has(vaultId)) {
+    changes = changes.filter((event) => {
+      if (!isTombstoned(vaultId, event.path)) {
+        return true;
+      }
+      // Keep the baseline honest so the path is not re-diffed every poll.
+      next.delete(event.path);
+      return false;
+    });
+  }
+
   let emitted = 0;
 
   // Advance only the paths actually delivered; remaining changes stay in the
@@ -152,13 +200,10 @@ async function start(vaultId, backend, options = {}) {
     return pollers.get(vaultId);
   }
 
-  const intervalMs = Math.max(
-    MIN_INTERVAL_MS,
-    options.intervalMs || DEFAULT_INTERVAL_MS,
-  );
+  const requestedInterval = options.intervalMs || DEFAULT_INTERVAL_MS;
 
   // Register before the initial network await so disable can cancel startup.
-  const entry = { backend, snapshot: null, intervalMs, timer: null, running: false, refreshTask: null, stopped: false };
+  const entry = { backend, snapshot: null, intervalMs: requestedInterval, timer: null, running: false, refreshTask: null, stopped: false };
   pollers.set(vaultId, entry);
   let snapshot = null;
 
@@ -176,16 +221,25 @@ async function start(vaultId, backend, options = {}) {
   if (entry.stopped) return entry;
   entry.snapshot = snapshot;
 
-  entry.timer = setInterval(() => {
-    if (entry.refreshTask) {
-      return; // a slow poll must not stack up
+  // A crawl-based vault is slow per poll; backing off keeps the DAV server calm
+  // without making the responsive (single-request) case wait.
+  if (options.intervalMs === undefined && entry.snapshot !== null) {
+    const crawlCost = entry.lastCostMs || 0;
+    if (crawlCost > CRAWL_COST_MS) {
+      entry.intervalMs = CRAWL_INTERVAL_MS;
     }
-    refresh(vaultId).catch(() => {});
-  }, intervalMs);
-
-  if (typeof entry.timer.unref === "function") {
-    entry.timer.unref();
   }
+
+  const arm = () => {
+    entry.timer = setInterval(() => {
+      if (entry.refreshTask) {
+        return; // a slow poll must not stack up
+      }
+      refresh(vaultId).catch(() => {});
+    }, entry.intervalMs);
+    if (typeof entry.timer.unref === "function") entry.timer.unref();
+  };
+  arm();
 
   pollers.set(vaultId, entry);
 
@@ -215,6 +269,7 @@ function stopAll() {
 module.exports = {
   start,
   refresh,
+  markDeleted,
   stop,
   stopAll,
   diff,
