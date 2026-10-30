@@ -26,7 +26,6 @@ const {
 } = writeCoalescer;
 const bootstrapCache = require("../cache");
 const remoteVaults = require("../webdav/registry");
-const remoteWatcher = require("../webdav/remote-watcher");
 
 // Coalesced writes must travel the same dispatcher as the routes, otherwise a
 // write to a mounted WebDAV vault lands on the empty mount point instead.
@@ -100,12 +99,9 @@ async function applyToTree(req, events) {
 
     await bootstrapCache.applyMutation(vaultId, batch);
 
-    // A remote vault has no filesystem event, so nobody learns about this write
-    // until the next poll. Poll now instead, so other open clients refresh
-    // immediately and this client's own listing cannot lag behind the server.
-    if (remoteVaults.backendForVaultId(vaultId)) {
-      remoteWatcher.refresh(vaultId).catch(() => {});
-    }
+    // A remote vault has no filesystem event, so other clients only learn about
+    // this write from the next scheduled poll. Do not poll here: every write
+    // (autosave included) would otherwise trigger a full directory crawl.
   } catch (e) {
     const paths = batch ? batch.map((event) => event.path).join(", ") : "";
 

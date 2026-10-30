@@ -11,10 +11,12 @@
 
 const { watcher } = require("@ignis/server-core");
 
-// Remote vaults have no push channel, so this interval is the worst-case delay
-// before an external edit shows up. One poll is a single PROPFIND round-trip
-// (~120ms for 1064 entries), so a few seconds stays cheap while feeling live.
-const DEFAULT_INTERVAL_MS = 5000;
+// Remote vaults have no push channel, so this interval bounds how long an
+// external edit takes to appear. A poll crawls every directory (one PROPFIND
+// each), so a short interval multiplies requests against the DAV server and
+// risks throttling; keep the upstream default and let VITREUS_WEBDAV_POLL_MS
+// opt into something faster on a small vault.
+const DEFAULT_INTERVAL_MS = 15000;
 const MIN_INTERVAL_MS = 3000;
 // A mass change (branch switch, bulk import) would otherwise flood the socket.
 const MAX_EVENTS_PER_POLL = 200;

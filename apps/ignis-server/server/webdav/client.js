@@ -370,7 +370,7 @@ function fileNode(rel, entry) {
 // refuse it outright. Rather than guess, a single-probe strategy is used:
 // request Infinity once, and fall back to bounded depth-1 crawling only when
 // the server clearly rejects it.
-const INFINITY_REJECT = new Set([400, 405, 501]);
+const INFINITY_REJECT = new Set([400, 403, 405, 409, 422, 501]);
 
 // depth: "auto" prefers one Infinity PROPFIND (a whole vault in a single
 // round-trip) and degrades to level-by-level crawling.
