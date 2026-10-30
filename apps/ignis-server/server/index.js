@@ -351,10 +351,8 @@ const server = app.listen(config.port, config.host, async () => {
     if (!backend) continue; // A runtime disable may have revoked this startup snapshot.
 
     try {
-      // chokidar on the empty mount point would never fire, so this vault gets a
-      // listener registry without a filesystem watcher plus a poller. Without the
-      // registry every poll sees no listeners and skips, so changes never arrive.
-      watcher.registerPolled(vaultId, dir);
+      // chokidar on the empty mount point would never fire, so start the
+      // poller instead of the filesystem watcher for these vaults.
       await remoteWatcher.start(vaultId, backend, {
         intervalMs: Number(process.env.VITREUS_WEBDAV_POLL_MS) || undefined,
       });
