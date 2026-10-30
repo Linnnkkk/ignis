@@ -22,7 +22,6 @@ import { initProxyBlockNotice } from "./notices/proxy-block-notice.js";
 import { initWriteGiveupNotice } from "./notices/write-giveup-notice.js";
 import { initImageRetry } from "./image-retry.js";
 import { initWechatImages } from "./wechat-images.js";
-import { installVaultEvents } from "./vault-events.js";
 import { installReadingLock } from "./reading-lock.js";
 
 class IgnisBridgePlugin extends Plugin {
@@ -46,7 +45,6 @@ class IgnisBridgePlugin extends Plugin {
     this._imageRetryUnsub = initImageRetry();
     this._wechatImagesUnsub = initWechatImages();
     this._folderDropUnsub = installFolderDrop(this.app);
-    this._vaultEventsUnsub = installVaultEvents(this.app);
 
     const flags = window.__ignis.flags || {};
 
@@ -110,10 +108,6 @@ class IgnisBridgePlugin extends Plugin {
 
     if (this._folderDropUnsub) {
       this._folderDropUnsub();
-    }
-
-    if (this._vaultEventsUnsub) {
-      this._vaultEventsUnsub();
     }
 
     if (this._pluginTogglesUnsub) {
