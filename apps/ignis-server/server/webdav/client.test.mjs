@@ -241,6 +241,23 @@ describe("webdav tree crawl", () => {
 });
 
 describe("multistatus parsing", () => {
+  it("does not invent files from failed resources inside a 207 envelope", () => {
+    const xml = '<D:multistatus xmlns:D="DAV:">' +
+      '<D:response><D:href>/dav/gone.md</D:href><D:status>HTTP/1.1 404 Not Found</D:status></D:response>' +
+      '<D:response><D:href>/dav/missing.md</D:href><D:propstat><D:prop><D:resourcetype/></D:prop><D:status>HTTP/1.1 404 Not Found</D:status></D:propstat></D:response>' +
+      '</D:multistatus>';
+    expect(parseMultistatus(xml)).toEqual([]);
+  });
+
+  it("surfaces per-resource permission and server failures instead of treating them as deletion", () => {
+    for (const status of [403, 500, 503]) {
+      const response = `<multistatus><response><href>/dav/private.md</href><status>HTTP/1.1 ${status} Failed</status></response></multistatus>`;
+      const propstat = `<multistatus><response><href>/dav/private.md</href><propstat><prop><resourcetype/></prop><status>HTTP/1.1 ${status} Failed</status></propstat></response></multistatus>`;
+      expect(() => parseMultistatus(response)).toThrow(WebdavError);
+      expect(() => parseMultistatus(propstat)).toThrow(WebdavError);
+    }
+  });
+
   it("reads properties without a namespace prefix", () => {
     const xml =
       "<multistatus><response><href>/dav/f.md</href><propstat><prop>" +

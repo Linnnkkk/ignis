@@ -5,6 +5,14 @@ import http from "http";
 const require = createRequire(import.meta.url);
 const { WebdavBackend } = require("./backend.js");
 
+describe("stat only accepts the requested successful resource", () => {
+  it("does not substitute a parent's entry for a missing requested file", async () => {
+    const backend = new WebdavBackend("http://example.invalid/dav/");
+    backend.propfind = async () => [{ href: "/dav/", isDir: true, size: 0, mtime: 1 }];
+    await expect(backend.stat("missing.md")).rejects.toMatchObject({ code: "ENOENT" });
+  });
+});
+
 // In-memory WebDAV server covering the operations the adapter performs.
 function makeServer(files) {
   // files: { "rel": { dir: true } | { body: Buffer, mtime: number } }
@@ -82,7 +90,10 @@ function makeServer(files) {
 
     if (req.method === "PROPFIND") {
       if (!spec && !isRoot) {
-        res.writeHead(404).end();
+        // A valid DAV server can report resource failure inside HTTP 207.
+        res.writeHead(207, { "Content-Type": "application/xml" }).end(
+          `<D:multistatus xmlns:D="DAV:"><D:response><D:href>/dav/${rel}</D:href><D:status>HTTP/1.1 404 Not Found</D:status></D:response></D:multistatus>`,
+        );
         return;
       }
 

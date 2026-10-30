@@ -5,7 +5,7 @@ const require = createRequire(import.meta.url);
 const { watcher } = require("@ignis/server-core");
 const { diff, pollOnce, start, stop, stopAll, refresh } = require("./remote-watcher.js");
 
-afterEach(() => { stopAll(); vi.restoreAllMocks(); });
+afterEach(() => { stopAll(); vi.restoreAllMocks(); vi.useRealTimers(); });
 
 describe("remote changes use the watcher event contract the client applies", () => {
   it("sends a new directory as folder-created with nested stat, not as a file", () => {
@@ -59,6 +59,28 @@ describe("remote changes use the watcher event contract the client applies", () 
 });
 
 describe("remote refresh after a write", () => {
+  it("waits after a slow scan and never overlaps periodic requests", async () => {
+    vi.useFakeTimers();
+    vi.spyOn(watcher, "hasListeners").mockReturnValue(true);
+    let finish;
+    const listTree = vi.fn().mockResolvedValueOnce({ tree: {} }).mockImplementation(() => new Promise((resolve) => { finish = resolve; }));
+    await start("slow", { listTree });
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(listTree).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(20000);
+    expect(listTree).toHaveBeenCalledTimes(2);
+    finish({ tree: {} });
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(4999);
+    expect(listTree).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(listTree).toHaveBeenCalledTimes(3);
+    stop("slow");
+    finish({ tree: {} });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it("runs one serialized poll per call so overlapping triggers cannot double-report", async () => {
     vi.spyOn(watcher, "hasListeners").mockReturnValue(true);
     const emit = vi.spyOn(watcher, "emitEvent").mockReturnValue(true);
@@ -83,39 +105,22 @@ describe("remote refresh after a write", () => {
   });
 });
 
-describe("a confirmed delete outranks a stale server listing", () => {
-  it("never resurrects a tombstoned path even when the listing still reports it", async () => {
+describe("confirmed remote listings preserve delete and recreate semantics", () => {
+  it("delivers a deletion and a later same-name recreation without hiding it", async () => {
     vi.spyOn(watcher, "hasListeners").mockReturnValue(true);
     const emit = vi.spyOn(watcher, "emitEvent").mockReturnValue(true);
-    // Alist keeps returning the deleted file in listings for minutes.
+    let tree = {};
     const entry = {
-      snapshot: new Map([["keep.md", { type: "file", size: 1, mtime: 1, ctime: 1 }]]),
-      backend: { listTree: async () => ({ tree: {
-        "keep.md": { type: "file", size: 1, mtime: 1, ctime: 1 },
-        "gone.md": { type: "file", size: 5, mtime: 5, ctime: 5 },
-      } }) },
+      snapshot: new Map([["note.md", { type: "file", size: 1, mtime: 1, ctime: 1 }]]),
+      backend: { listTree: async () => ({ tree }) },
     };
-    require("./remote-watcher.js").markDeleted("tomb", ["gone.md"]);
-    const result = await pollOnce("tomb", entry);
-    expect(result.events).toBe(0);
-    expect(emit).not.toHaveBeenCalled();
-    expect(entry.snapshot.has("gone.md")).toBe(false);
-    // Second poll: baseline is consistent, still nothing.
-    expect((await pollOnce("tomb", entry)).events).toBe(0);
-  });
-
-  it("still reports an unrelated change while a tombstone is active", async () => {
-    vi.spyOn(watcher, "hasListeners").mockReturnValue(true);
-    const emit = vi.spyOn(watcher, "emitEvent").mockReturnValue(true);
-    const entry = {
-      snapshot: new Map([["keep.md", { type: "file", size: 1, mtime: 1, ctime: 1 }]]),
-      backend: { listTree: async () => ({ tree: {
-        "keep.md": { type: "file", size: 2, mtime: 2, ctime: 2 },
-        "gone.md": { type: "file", size: 5, mtime: 5, ctime: 5 },
-      } }) },
-    };
-    require("./remote-watcher.js").markDeleted("tomb2", ["gone.md"]);
-    expect((await pollOnce("tomb2", entry)).events).toBe(1);
-    expect(emit.mock.calls.map((c) => [c[1].type, c[1].path])).toEqual([["modified", "keep.md"]]);
+    expect((await pollOnce("recreate", entry)).events).toBe(1);
+    expect(entry.snapshot.has("note.md")).toBe(false);
+    tree = { "note.md": { type: "file", size: 7, mtime: 10, ctime: 10 } };
+    expect((await pollOnce("recreate", entry)).events).toBe(1);
+    expect(emit.mock.calls.map((c) => [c[1].type, c[1].path])).toEqual([
+      ["deleted", "note.md"], ["created", "note.md"],
+    ]);
+    expect(entry.snapshot.get("note.md").size).toBe(7);
   });
 });

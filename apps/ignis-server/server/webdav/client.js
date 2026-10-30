@@ -264,12 +264,31 @@ function parseMultistatus(xml) {
       continue;
     }
 
+    // 207 describes the envelope, not the success of each resource. A missing
+    // resource can still have an href and a response-level 404 inside it.
+    const responseStatus = firstMatch(block.replace(/<propstat(?:\s[^>]*)?>[\s\S]*?<\/propstat>/gi, ""), "status");
+    if (responseStatus && !/\s2\d\d\b/.test(responseStatus)) {
+      const status = Number(responseStatus.match(/\s(\d{3})\b/)?.[1]);
+      if (status === 404 || status === 410) continue;
+      throw new WebdavError("WebDAV resource failed inside multistatus", status || 502);
+    }
+    const properties = propBlocks(block);
+    if (properties.length === 0) {
+      const statuses = Array.from(block.matchAll(/<status(?:\s[^>]*)?>([^<]*)<\/status>/gi),
+        (match) => Number(match[1].match(/\s(\d{3})\b/)?.[1]));
+      const failure = statuses.find((status) => status !== 404 && status !== 410);
+      if (failure || statuses.length === 0) {
+        throw new WebdavError("WebDAV resource has no successful properties", failure || 502);
+      }
+      continue;
+    }
+
     let isDir = false;
     let size = 0;
     let mtime = 0;
     let ctime = 0;
 
-    for (const prop of propBlocks(block)) {
+    for (const prop of properties) {
       if (/<collection\s*\/?>/i.test(prop) || /<collection[\s>]/i.test(prop)) {
         isDir = true;
       }

@@ -135,7 +135,7 @@ class WebdavBackend {
       const found = toRelPath(e.href, this.basePath);
 
       return found === self;
-    }) || entries[0];
+    });
 
     if (!target) {
       throw mapError(404, "stat");
