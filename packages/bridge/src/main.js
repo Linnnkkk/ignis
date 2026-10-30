@@ -3,6 +3,7 @@ import {
   showFilePicker,
   addFileMenuItems,
   addFolderMenuItems,
+  installFolderDrop,
 } from "./file-actions.js";
 import {
   patchSettingsModal,
@@ -43,6 +44,7 @@ class IgnisBridgePlugin extends Plugin {
     this._proxyBlockUnsub = initProxyBlockNotice(this.app);
     this._imageRetryUnsub = initImageRetry();
     this._wechatImagesUnsub = initWechatImages();
+    this._folderDropUnsub = installFolderDrop(this.app);
 
     const flags = window.__ignis.flags || {};
 
@@ -102,6 +104,10 @@ class IgnisBridgePlugin extends Plugin {
 
     if (this._wechatImagesUnsub) {
       this._wechatImagesUnsub();
+    }
+
+    if (this._folderDropUnsub) {
+      this._folderDropUnsub();
     }
 
     if (this._pluginTogglesUnsub) {
