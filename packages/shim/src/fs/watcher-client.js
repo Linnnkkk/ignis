@@ -7,6 +7,23 @@ import { normalize } from "../util/path.js";
 
 const RESYNC_DEBOUNCE_MS = 1000;
 const METADATA_CHANNEL = "metadata";
+// The caches above only answer fs calls. Obsidian's file explorer and open
+// editors listen to vault events, so every applied change is also announced.
+const UI_EVENT = "ignis:fs-event";
+
+function announce(type, filePath) {
+  // A missing window must not abort the event loop that follows: one listener
+  // throwing used to stop the remaining deleted paths from being dispatched.
+  if (typeof window === "undefined" || typeof window.dispatchEvent !== "function") {
+    return;
+  }
+
+  try {
+    window.dispatchEvent(new CustomEvent(UI_EVENT, { detail: { type, path: filePath } }));
+  } catch (error) {
+    console.error("[shim:fs] UI event failed:", error);
+  }
+}
 
 function parentDir(path) {
   const lastSlash = path.lastIndexOf("/");
@@ -72,6 +89,7 @@ export function createWatcherClient(
 
     contentCache.invalidate(path);
     fsWatch._dispatch("created", path);
+    announce("created", path);
 
     return true;
   }
@@ -85,6 +103,7 @@ export function createWatcherClient(
 
     metadataCache.set(path, { type: "directory" });
     fsWatch._dispatch("folder-created", path);
+    announce("folder-created", path);
 
     return true;
   }
@@ -107,6 +126,7 @@ export function createWatcherClient(
 
     contentCache.invalidate(path);
     fsWatch._dispatch("modified", path);
+    announce("modified", path);
 
     return true;
   }
@@ -135,6 +155,7 @@ export function createWatcherClient(
     for (const key of removed) {
       contentCache.invalidate(key);
       fsWatch._dispatch("deleted", key);
+      announce("deleted", key);
     }
 
     return true;
