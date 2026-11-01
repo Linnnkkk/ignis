@@ -1,6 +1,7 @@
 import { showVaultManager } from "../ui-registry.js";
 import { vaultService } from "@ignis/services";
 import { sendRequest } from "../util/send-request.js";
+import { exportPdf } from "./pdf-export.js";
 
 const listeners = new Map();
 
@@ -196,23 +197,19 @@ export const ipcRenderer = {
     }
 
     if (channel === "print-to-pdf") {
-      const iframe = window.__popupIframe;
-
-      if (iframe) {
-        setTimeout(() => {
-          iframe.contentWindow.print();
-          setTimeout(() => {
-            iframe.contentWindow.close();
-            ipcRenderer._emit("print-to-pdf", { success: true });
-          }, 500);
-        }, 200);
-      } else {
-        window.print();
-
-        queueMicrotask(() => {
-          ipcRenderer._emit("print-to-pdf", { success: true });
-        });
-      }
+      // Each request owns the listeners registered immediately before send.
+      // A concurrent rejected export must not settle the active export's Promise.
+      const callbacks = (listeners.get(channel) || []).splice(0);
+      const complete = result => {
+        const event = result.success ? {} : {
+          then(_resolve, reject) { reject(new Error(result.error || "PDF export failed")); },
+        };
+        for (const callback of callbacks) callback(event, result);
+      };
+      exportPdf(args[0]).then(
+        path => complete({ success: true, path }),
+        error => complete({ success: false, error: error.message }),
+      );
       return;
     }
   },
@@ -275,7 +272,13 @@ export const ipcRenderer = {
 
     if (arr) {
       for (const fn of arr) {
-        fn({}, ...args);
+        // Obsidian passes its Promise resolve function directly to once().
+        // A rejecting thenable as the event makes that Promise reject even in
+        // versions which ignore the response payload. No renderer patch needed.
+        const event = channel === "print-to-pdf" && args[0]?.success === false
+          ? { then(_resolve, reject) { reject(new Error(args[0].error || "PDF export failed")); } }
+          : {};
+        fn(event, ...args);
       }
     }
   },

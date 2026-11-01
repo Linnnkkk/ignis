@@ -207,6 +207,11 @@ export const dialogShim = {
 
     const defaultName =
       options?.defaultPath?.split(/[/\\]/).pop() || "download";
+    // PDF destination is selected by the native picker after rendering. This is
+    // a suggested filename only, never a fictitious system download location.
+    if (window.vtPdf && options?.filters?.some(filter => filter.extensions?.includes("pdf"))) {
+      return { canceled: false, filePath: defaultName };
+    }
     const name = await showPromptDialog(
       "Save File",
       "Save as:",

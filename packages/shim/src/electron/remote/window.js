@@ -188,10 +188,7 @@ const currentWebContents = {
   },
 
   printToPDF(options) {
-    return new Promise((resolve) => {
-      window.print();
-      resolve(Buffer.from([]));
-    });
+    return Promise.reject(new Error("Use Obsidian Export to PDF to save a PDF through the native host"));
   },
 
   capturePage(rect) {
@@ -319,7 +316,7 @@ export function registerPopupWindow() {
     },
     setZoomLevel() {},
     printToPDF(options) {
-      return Promise.resolve(Buffer.from([]));
+      return Promise.reject(new Error("Use Obsidian Export to PDF to save a PDF through the native host"));
     },
     executeJavaScript(code) {
       try {
