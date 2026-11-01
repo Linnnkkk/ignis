@@ -1,6 +1,33 @@
 import { describe, it, expect } from "vitest";
 import { MetadataCache } from "./metadata-cache.js";
 
+describe("ordered folder index", () => {
+  it("matches the global snapshot after populate, updates, deletions and renames", () => {
+    const cache = new MetadataCache();
+    const file = { type: "file", size: 10 };
+    const verify = () => {
+      const parents = new Set(["", "missing", "a", "b", "a/sub", "b/sub"]);
+      for (const path of cache.keys()) parents.add(path.slice(0, Math.max(0, path.lastIndexOf("/"))));
+      for (const parent of parents) {
+        const expected = cache.keys().filter(path => {
+          const slash = path.lastIndexOf("/");
+          return (slash < 0 ? "" : path.slice(0, slash)) === parent;
+        });
+        expect([...cache.iterateFolder(parent)]).toEqual(expected);
+      }
+    };
+    cache.populate({ "root.md": file, "a/one.md": file, "a/sub/two.md": file, "b/old.md": file }); verify();
+    cache.set("a\\three.md", file); verify();
+    cache.set("a/one.md", { type: "directory", size: 0 }); verify();
+    cache.delete("/a/three.md/"); verify();
+    cache.rename("a", "b"); verify();
+    expect(cache.has("b/old.md")).toBe(false);
+    cache.deleteSubtree("b/sub"); verify();
+    cache.populate({ "fresh/new.md": file }); verify();
+    expect([...cache.iterateFolder("b")]).toEqual([]);
+  });
+});
+
 // -- Path normalization ----------------------------------------------
 
 describe("MetadataCache path normalization", () => {

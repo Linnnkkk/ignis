@@ -6,14 +6,16 @@ export class MetadataCache {
   constructor() {
     // Map<string, { type: 'file'|'directory', size: number, mtime: number, ctime: number }>
     this._entries = new Map();
+    this._folders = new Map(); // parent -> ordered direct paths
   }
 
   // Populate from a server-provided tree object
   // tree shape: { "relative/path": { type, size, mtime, ctime }, ... }
   populate(tree) {
     this._entries.clear();
+    this._folders.clear();
     for (const [path, meta] of Object.entries(tree)) {
-      this._entries.set(this._normalize(path), meta);
+      this.set(path, meta);
     }
   }
 
@@ -26,18 +28,42 @@ export class MetadataCache {
   }
 
   set(path, meta) {
-    this._entries.set(this._normalize(path), meta);
+    const norm = this._normalize(path);
+    if (!this._entries.has(norm)) {
+      const parent = this._parent(norm);
+      let paths = this._folders.get(parent);
+      if (!paths) this._folders.set(parent, paths = new Set());
+      paths.add(norm);
+    }
+    this._entries.set(norm, meta);
   }
 
   delete(path) {
-    this._entries.delete(this._normalize(path));
+    const norm = this._normalize(path);
+    this._entries.delete(norm);
+    const parent = this._parent(norm);
+    const paths = this._folders.get(parent);
+    if (paths) {
+      paths.delete(norm);
+      if (!paths.size) this._folders.delete(parent);
+    }
+  }
+
+  _parent(path) {
+    const slash = path.lastIndexOf("/");
+    return slash < 0 ? "" : path.slice(0, slash);
+  }
+
+  // No eligibility is cached: content, pending reads, type and size may change.
+  iterateFolder(dirPath) {
+    return this._folders.get(this._normalize(dirPath))?.values() || [][Symbol.iterator]();
   }
 
   deleteSubtree(path) {
     const removed = this._subtree(this._normalize(path)).map(([key]) => key);
 
     for (const key of removed) {
-      this._entries.delete(key);
+      this.delete(key);
     }
 
     return removed;
@@ -55,8 +81,8 @@ export class MetadataCache {
     const cleared = this.deleteSubtree(newNorm);
 
     for (const [key, val] of moved) {
-      this._entries.delete(key);
-      this._entries.set(newNorm + key.slice(oldNorm.length), val);
+      this.delete(key);
+      this.set(newNorm + key.slice(oldNorm.length), val);
     }
 
     return cleared;

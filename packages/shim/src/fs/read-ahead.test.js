@@ -60,6 +60,29 @@ afterEach(() => {
 });
 
 describe("the notes a cache miss fetches alongside", () => {
+  it("fills a sparse folder without scanning every unrelated path", async () => {
+    metadataCache.populate({
+      "other/0.md": file(), "other/1.md": file(), "other/2.md": file(),
+      ...Object.fromEntries(Array.from({ length: 10000 }, (_, i) => [`noise/${i}.png`, file()])),
+      "local/one.md": file(),
+    });
+    let visited = 0;
+    const original = metadataCache.iterateKeys.bind(metadataCache);
+    vi.spyOn(metadataCache, "iterateKeys").mockImplementation(function* () {
+      for (const path of original()) { visited++; yield path; }
+    });
+    const ahead = createReadAhead(metadataCache, contentCache);
+    ahead.fetchAround("local/missed.md");
+    await ahead.inFlightBatchFor("other/2.md");
+    expect(batchRequests.flat()).toEqual(["local/one.md", "other/0.md", "other/1.md", "other/2.md"]);
+    expect(visited).toBe(3);
+    metadataCache.rename("local", "renamed");
+    contentCache.clear();
+    const next = createReadAhead(metadataCache, contentCache);
+    next.fetchAround("renamed/missed.md");
+    await next.inFlightBatchFor("renamed/one.md");
+    expect(batchRequests.flat().slice(4)[0]).toBe("renamed/one.md");
+  });
   it("stops early without allocating a snapshot of the vault keys", async () => {
     metadataCache.populate(Object.fromEntries(Array.from({ length: 10000 }, (_, i) => [`n/${i}.md`, file()])));
     vi.spyOn(metadataCache, "keys").mockImplementation(() => { throw Error("snapshot not allowed"); });
@@ -171,7 +194,7 @@ describe("read-ahead and the cache's free room", () => {
   it("does not rescan the tree until the cache has room for the skipped batch", () => {
     contentCache = new ContentCache(1000);
     metadataCache.populate(notes(5, 300));
-    const keys = vi.spyOn(metadataCache, "iterateKeys");
+    const keys = vi.spyOn(metadataCache, "iterateFolder");
 
     const readAhead = createReadAhead(metadataCache, contentCache);
     readAhead.fetchAround("n/0.md");

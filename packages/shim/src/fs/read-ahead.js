@@ -25,10 +25,10 @@ export function createReadAhead(metadataCache, contentCache) {
     return contentCache.maxSize - contentCache.currentBytes - inFlightBytes;
   }
 
-  function isCandidate(path, missedPath) {
+  function isCandidate(path, missedPath, coordinator) {
     if (
       path === missedPath ||
-      readCoordinator(contentCache).pending(path) ||
+      coordinator.pending(path) ||
       contentCache.has(path) ||
       !isTextPath(path) ||
       isPluginAsset(path)
@@ -48,26 +48,20 @@ export function createReadAhead(metadataCache, contentCache) {
 
   function candidatesAround(missedPath) {
     const folder = parentDir(missedPath);
-    const sameFolder = [];
-    const elsewhere = [];
-
+    const selected = [];
+    const coordinator = readCoordinator(contentCache);
+    for (const path of metadataCache.iterateFolder(folder)) {
+      if (isCandidate(path, missedPath, coordinator)) selected.push(path);
+      if (selected.length === READ_AHEAD_FILES) return selected;
+    }
+    // Preserve same-folder-first and original global insertion order for fallback.
     for (const path of metadataCache.iterateKeys()) {
-      if (sameFolder.length >= READ_AHEAD_FILES) {
-        break;
-      }
-
-      if (!isCandidate(path, missedPath)) {
-        continue;
-      }
-
-      if (parentDir(path) === folder) {
-        sameFolder.push(path);
-      } else if (elsewhere.length < READ_AHEAD_FILES) {
-        elsewhere.push(path);
+      if (parentDir(path) !== folder && isCandidate(path, missedPath, coordinator)) {
+        selected.push(path);
+        if (selected.length === READ_AHEAD_FILES) break;
       }
     }
-
-    return [...sameFolder, ...elsewhere].slice(0, READ_AHEAD_FILES);
+    return selected;
   }
 
   function inFlightBatchFor(path) {
