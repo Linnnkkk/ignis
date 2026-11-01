@@ -302,6 +302,209 @@ describe("WebdavBackend conditional AI writes", () => {
   });
 });
 
+// Hold GET responses explicitly so concurrency assertions do not depend on timing.
+async function withPendingDav(test) {
+  const gets = [];
+  const mutations = [];
+  const waiters = [];
+  const notify = () => {
+    for (const waiter of [...waiters]) {
+      if (waiter.ready()) {
+        waiters.splice(waiters.indexOf(waiter), 1);
+        waiter.resolve();
+      }
+    }
+  };
+  const waitFor = (ready) => ready() ? Promise.resolve() : new Promise(resolve => {
+    waiters.push({ ready, resolve });
+  });
+  const server = http.createServer(async (req, res) => {
+    const rel = decodeURIComponent(new URL(req.url, "http://localhost").pathname).slice(5);
+    if (req.method === "GET") {
+      gets.push({ rel, res, req });
+    } else if (req.method === "PROPFIND") {
+      res.writeHead(207).end(`<d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav/${rel}</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>`);
+    } else {
+      for await (const chunk of req) { /* drain mutation bodies */ }
+      mutations.push({ method: req.method, rel, res });
+    }
+    notify();
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const base = `http://127.0.0.1:${server.address().port}/dav/`;
+  const dav = new WebdavBackend(base);
+  const finish = (index, body = "body", status = 200) => gets[index].res.writeHead(status).end(body);
+  try { await test({ dav, base, gets, mutations, waitFor, finish }); }
+  finally {
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+  }
+}
+
+describe("WebdavBackend readFile in-flight sharing", () => {
+  it("shares normalized paths across encodings, isolates buffers, and never caches completed bodies", async () => {
+    await withPendingDav(async ({ dav, gets, waitFor, finish }) => {
+      const reads = [dav.readFile("笔记/a.md"), dav.readFile("/笔记/a.md/"),
+        dav.readFile("笔记/a.md", "utf8"), dav.readFile("笔记/a.md", "utf-8")];
+      await waitFor(() => gets.length === 1);
+      finish(0, "hello 世界");
+      const [first, second, utf8, alias] = await Promise.all(reads);
+      expect(gets).toHaveLength(1);
+      expect(Buffer.isBuffer(first)).toBe(true);
+      expect(first.equals(second)).toBe(true);
+      first.fill(0);
+      expect(second.toString()).toBe("hello 世界");
+      expect(utf8).toBe("hello 世界");
+      expect(alias).toBe(utf8);
+      const fresh = dav.readFile("笔记/a.md");
+      await waitFor(() => gets.length === 2);
+      finish(1, "updated");
+      expect((await fresh).toString()).toBe("updated");
+      expect(dav._readFiles.size).toBe(0);
+    });
+  });
+
+  it("preserves partial binary responses and existing non-UTF8 encoding behavior", async () => {
+    await withPendingDav(async ({ dav, gets, waitFor, finish }) => {
+      const binary = Buffer.from([0, 255, 128, 65]);
+      const reads = [dav.readFile("a"), dav.readFile("a", "binary")];
+      await waitFor(() => gets.length === 1);
+      finish(0, binary, 206);
+      for (const body of await Promise.all(reads)) {
+        expect(Buffer.isBuffer(body)).toBe(true);
+        expect(body).toEqual(binary);
+      }
+    });
+  });
+
+  it("keeps different paths and backend instances independent, including empty bodies", async () => {
+    await withPendingDav(async ({ dav, base, gets, waitFor, finish }) => {
+      const other = new WebdavBackend(base);
+      const reads = [dav.readFile("a"), dav.readFile("b"), other.readFile("a")];
+      await waitFor(() => gets.length === 3);
+      gets.forEach((_, index) => finish(index, ""));
+      for (const body of await Promise.all(reads)) expect(body).toEqual(Buffer.alloc(0));
+    });
+  });
+
+  it.each([[404, "ENOENT"], [401, "EACCES"], [403, "EACCES"], [500, "EIO"]])(
+    "shares HTTP %s failures and retries after rejection", async (status, code) => {
+      await withPendingDav(async ({ dav, gets, waitFor, finish }) => {
+        const reads = Promise.allSettled([dav.readFile("a"), dav.readFile("a", "utf8")]);
+        await waitFor(() => gets.length === 1);
+        finish(0, "error", status);
+        const results = await reads;
+        for (const result of results) expect(result).toMatchObject({ status: "rejected", reason: { code, status } });
+        const retry = dav.readFile("a", "utf8");
+        await waitFor(() => gets.length === 2);
+        finish(1, "recovered");
+        expect(await retry).toBe("recovered");
+      });
+    },
+  );
+
+  it("shares transport errors without leaving rejected promises cached", async () => {
+    await withPendingDav(async ({ dav, gets, waitFor, finish }) => {
+      const reads = Promise.allSettled([dav.readFile("a"), dav.readFile("a")]);
+      await waitFor(() => gets.length === 1);
+      gets[0].req.socket.destroy();
+      for (const result of await reads) expect(result.status).toBe("rejected");
+      const retry = dav.readFile("a");
+      await waitFor(() => gets.length === 2);
+      finish(1);
+      await retry;
+    });
+  });
+
+  const mutationCases = [
+    ["writeFile", dav => dav.writeFile("dir", "new"), ["dir"]],
+    ["conditionalWrite", dav => dav.conditionalWrite("dir", "new", { etag: '"v1"' }), ["dir"]],
+    ["rename", dav => dav.rename("dir", "target"), ["dir/a", "target/a"]],
+    ["copyFile", dav => dav.copyFile("source", "dir"), ["dir/a"]],
+    ["mkdir", dav => dav.mkdir("dir"), ["dir/a"]],
+    ["unlink", dav => dav.unlink("dir"), ["dir/a"]],
+    ["rmdir", dav => dav.rmdir("dir"), ["dir/a"]],
+    ["recursive rm", dav => dav.rm("dir", { recursive: true }), ["dir/a"]],
+    ["rm", dav => dav.rm("dir"), ["dir/a"]],
+    ["utimes", dav => dav.utimes("dir", 0, 0), ["dir"]],
+  ];
+  it.each(mutationCases)("%s detaches relevant reads before mutation completion", async (_name, mutate, paths) => {
+    await withPendingDav(async ({ dav, gets, mutations, waitFor, finish }) => {
+      const old = paths.map(path => dav.readFile(path, "utf8"));
+      const sibling = dav.readFile("directory/a", "utf8");
+      await waitFor(() => gets.length === paths.length + 1);
+      const mutation = mutate(dav);
+      await waitFor(() => mutations.length === 1);
+      const fresh = paths.map(path => dav.readFile(path, "utf8"));
+      const sameSibling = dav.readFile("directory/a", "utf8");
+      await waitFor(() => gets.length === paths.length * 2 + 1);
+      // Finish detached GETs while their replacements are still pending.
+      paths.forEach((_, index) => finish(index, "old"));
+      expect(await Promise.all(old)).toEqual(paths.map(() => "old"));
+      const joined = paths.map(path => dav.readFile(path, "utf8"));
+      mutations[0].res.writeHead(204).end();
+      await mutation;
+      paths.forEach((_, index) => finish(paths.length + 1 + index, "new"));
+      finish(paths.length, "sibling");
+      expect(await Promise.all(fresh)).toEqual(paths.map(() => "new"));
+      expect(await Promise.all(joined)).toEqual(paths.map(() => "new"));
+      expect(await sibling).toBe("sibling");
+      expect(await sameSibling).toBe("sibling");
+      expect(gets).toHaveLength(paths.length * 2 + 1);
+    });
+  });
+
+  it("root mutations detach all pending descendants", async () => {
+    await withPendingDav(async ({ dav, gets, mutations, waitFor, finish }) => {
+      const old = [dav.readFile("a"), dav.readFile("dir/b")];
+      await waitFor(() => gets.length === 2);
+      const mutation = dav.rm("", { recursive: true });
+      await waitFor(() => mutations.length === 1);
+      const fresh = [dav.readFile("a"), dav.readFile("dir/b")];
+      await waitFor(() => gets.length === 4);
+      mutations[0].res.writeHead(204).end();
+      gets.forEach((_, index) => finish(index));
+      await Promise.all([...old, ...fresh, mutation]);
+    });
+  });
+
+  it("appendFile detaches before its read-modify-write and again before PUT", async () => {
+    await withPendingDav(async ({ dav, gets, mutations, waitFor, finish }) => {
+      const old = dav.readFile("a", "utf8");
+      await waitFor(() => gets.length === 1);
+      const append = dav.appendFile("a", "+");
+      await waitFor(() => gets.length === 2);
+      finish(1, "current");
+      await waitFor(() => mutations.length === 1);
+      const fresh = dav.readFile("a", "utf8");
+      await waitFor(() => gets.length === 3);
+      finish(0, "old");
+      finish(2, "current+");
+      mutations[0].res.writeHead(204).end();
+      await append;
+      expect(await old).toBe("old");
+      expect(await fresh).toBe("current+");
+    });
+  });
+
+  it("a failed mutation still detaches old reads", async () => {
+    await withPendingDav(async ({ dav, gets, mutations, waitFor, finish }) => {
+      const old = dav.readFile("a");
+      await waitFor(() => gets.length === 1);
+      const mutation = dav.writeFile("a", "new");
+      const rejected = expect(mutation).rejects.toMatchObject({ code: "EIO" });
+      await waitFor(() => mutations.length === 1);
+      mutations[0].res.writeHead(500).end();
+      await rejected;
+      const fresh = dav.readFile("a");
+      await waitFor(() => gets.length === 2);
+      finish(0);
+      finish(1);
+      await Promise.all([old, fresh]);
+    });
+  });
+});
+
 describe("WebdavBackend streaming", () => {
   it("forwards Range and returns 206 with the requested slice", async () => {
     const { status, headers, stream } = await backend.openReadStream("图 片/pic.png", {

@@ -60,6 +60,21 @@ afterEach(() => {
 });
 
 describe("the notes a cache miss fetches alongside", () => {
+  it("stops early without allocating a snapshot of the vault keys", async () => {
+    metadataCache.populate(Object.fromEntries(Array.from({ length: 10000 }, (_, i) => [`n/${i}.md`, file()])));
+    vi.spyOn(metadataCache, "keys").mockImplementation(() => { throw Error("snapshot not allowed"); });
+    let visited = 0;
+    const original = metadataCache.iterateKeys.bind(metadataCache);
+    vi.spyOn(metadataCache, "iterateKeys").mockImplementation(function* () {
+      for (const path of original()) { visited++; yield path; }
+    });
+    const ahead = createReadAhead(metadataCache, contentCache);
+    ahead.fetchAround("n/missed.md");
+    await ahead.inFlightBatchFor("n/0.md");
+    expect(batchRequests.flat()).toEqual(["n/0.md", "n/1.md", "n/2.md", "n/3.md"]);
+    expect(visited).toBeLessThanOrEqual(5);
+    expect(metadataCache.keys).not.toHaveBeenCalled();
+  });
   it("takes the missed note's folder first, then the rest of the tree in order", async () => {
     metadataCache.populate({
       "a/1.md": file(),
@@ -73,7 +88,7 @@ describe("the notes a cache miss fetches alongside", () => {
     readAhead.fetchAround("b/missed.md");
     await readAhead.inFlightBatchFor("b/1.md");
 
-    expect(batchRequests[0]).toEqual(["b/1.md", "b/2.md", "a/1.md", "c/1.md"]);
+    expect(batchRequests.flat()).toEqual(["b/1.md", "b/2.md", "a/1.md", "c/1.md"]);
   });
 
   it("leaves out non-text, empty, oversized, plugin-asset, directory and cached paths", async () => {
@@ -96,7 +111,7 @@ describe("the notes a cache miss fetches alongside", () => {
     expect(batchRequests[0]).toEqual(["n/keep.md"]);
   });
 
-  it("leaves out notes another batch is already fetching", () => {
+  it("leaves out notes another batch is already fetching", async () => {
     holdBatches();
     metadataCache.populate({
       "n/first.md": file(),
@@ -109,11 +124,11 @@ describe("the notes a cache miss fetches alongside", () => {
     readAhead.fetchAround("n/first.md");
     readAhead.fetchAround("n/second.md");
 
-    expect(batchRequests[0]).toEqual(["n/second.md", "n/a.md", "n/b.md"]);
-    expect(batchRequests[1]).toEqual(["n/first.md"]);
+    await Promise.resolve();
+    expect(batchRequests.flat()).toEqual(["n/second.md", "n/a.md", "n/b.md", "n/first.md"]);
   });
 
-  it("fetches at most 49 notes, the missed note's folder first", async () => {
+  it("fetches at most four notes, the missed note's folder first", async () => {
     const tree = { "n/missed.md": file() };
 
     for (let i = 0; i < 30; i++) {
@@ -127,10 +142,8 @@ describe("the notes a cache miss fetches alongside", () => {
     readAhead.fetchAround("n/missed.md");
     await readAhead.inFlightBatchFor("n/0.md");
 
-    expect(batchRequests[0].length).toBe(49);
-    expect(batchRequests[0].slice(0, 30).every((p) => p.startsWith("n/"))).toBe(
-      true,
-    );
+    expect(batchRequests.flat().length).toBe(4);
+    expect(batchRequests.flat().every((p) => p.startsWith("n/"))).toBe(true);
   });
 });
 
@@ -158,7 +171,7 @@ describe("read-ahead and the cache's free room", () => {
   it("does not rescan the tree until the cache has room for the skipped batch", () => {
     contentCache = new ContentCache(1000);
     metadataCache.populate(notes(5, 300));
-    const keys = vi.spyOn(metadataCache, "keys");
+    const keys = vi.spyOn(metadataCache, "iterateKeys");
 
     const readAhead = createReadAhead(metadataCache, contentCache);
     readAhead.fetchAround("n/0.md");
@@ -177,10 +190,10 @@ describe("read-ahead and the cache's free room", () => {
     readAhead.fetchAround("n/0.md");
     await readAhead.inFlightBatchFor("n/1.md");
 
-    expect(batchRequests).toEqual([["n/1.md", "n/2.md", "n/3.md", "n/4.md"]]);
+    expect(batchRequests.flat()).toEqual(["n/1.md", "n/2.md", "n/3.md", "n/4.md"]);
   });
 
-  it("counts batches still in flight against the room", () => {
+  it("caps background reads across overlapping misses", async () => {
     holdBatches();
     contentCache = new ContentCache(1000);
 
@@ -199,8 +212,9 @@ describe("read-ahead and the cache's free room", () => {
     readAhead.fetchAround("a/missed.md");
     readAhead.fetchAround("b/missed.md");
 
-    expect(batchRequests.length).toBe(1);
-    expect(batchRequests[0].length).toBe(49);
+    await Promise.resolve();
+    expect(batchRequests.length).toBe(4);
+    expect(batchRequests.every((paths) => paths.length === 1)).toBe(true);
   });
 });
 

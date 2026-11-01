@@ -391,18 +391,51 @@ function fileNode(rel, entry) {
 // the server clearly rejects it.
 const INFINITY_REJECT = new Set([400, 403, 405, 409, 422, 501]);
 
+// Ownership, rather than a URL/auth string key, isolates backend sessions. A
+// caller creating fresh options per call should pass its backend as `session`.
+// Only pending scans are retained; a subsequent call always reads fresh data.
+const treeSessions = new WeakMap();
+const ignoreNothing = () => false;
+
+function listTree(vaultUrl, options = {}) {
+  const owner = options.session || options;
+  const { username = "", password = "", insecure = false,
+    timeout = DEFAULT_TIMEOUT_MS, concurrency = DEFAULT_CONCURRENCY,
+    isIgnored = ignoreNothing, maxDirectories = 5000, maxDepth = 64,
+    maxEntries = Infinity, depth = "auto" } = options;
+  const config = [vaultUrl, username, password, insecure, timeout];
+  let session = treeSessions.get(owner);
+  if (!session || !config.every((value, i) => Object.is(value, session.config[i]))) {
+    session = { config, infinityUnsupported: false, pending: [] };
+    treeSessions.set(owner, session);
+  }
+  const settings = [concurrency, isIgnored, maxDirectories, maxDepth, maxEntries, depth];
+  const existing = session.pending.find((scan) =>
+    settings.every((value, i) => Object.is(value, scan.settings[i])));
+  if (existing) return existing.task;
+
+  // Snapshot options so mutation after starting cannot alter an in-flight scan.
+  const scan = { settings };
+  scan.task = scanTree(vaultUrl, { ...options }, session).finally(() => {
+    session.pending.splice(session.pending.indexOf(scan), 1);
+  });
+  session.pending.push(scan);
+  return scan.task;
+}
+
 // depth: "auto" prefers one Infinity PROPFIND (a whole vault in a single
 // round-trip) and degrades to level-by-level crawling.
-async function listTree(vaultUrl, options = {}) {
+async function scanTree(vaultUrl, options, session) {
   const {
     username = "",
     password = "",
     insecure = false,
     concurrency = DEFAULT_CONCURRENCY,
     timeout = DEFAULT_TIMEOUT_MS,
-    isIgnored = () => false,
+    isIgnored = ignoreNothing,
     maxDirectories = 5000,
     maxDepth = 64,
+    maxEntries = Infinity,
     depth = "auto",
   } = options;
 
@@ -500,6 +533,11 @@ async function listTree(vaultUrl, options = {}) {
       return;
     }
 
+    if (tree[rel] === undefined && stats.directories + stats.files >= maxEntries) {
+      stats.truncated = true;
+      return;
+    }
+
     if (entry.isDir) {
       if (tree[rel] === undefined) {
         stats.directories += 1;
@@ -522,7 +560,7 @@ async function listTree(vaultUrl, options = {}) {
   // round-trip. Latency, not throughput, dominates a remote vault crawl
   // (measured: ~10s for 1000 folders at 50ms RTT with depth-1), so this
   // changes the user-visible startup cost by an order of magnitude.
-  if (depth === "auto" || depth === "infinity") {
+  if ((depth === "auto" && !session.infinityUnsupported) || depth === "infinity") {
     const target = new URL(origin + basePath).href;
 
     try {
@@ -546,6 +584,13 @@ async function listTree(vaultUrl, options = {}) {
             continue;
           }
 
+          if (isIgnored(rel)) continue;
+          const pathDepth = rel.split("/").length;
+          if (pathDepth > maxDepth + 1 || (entry.isDir && pathDepth > maxDepth)) {
+            stats.truncated = true;
+            continue;
+          }
+
           // Infinity responses repeat the same href on some servers; count each
           // path once.
           if (visited.has(rel)) {
@@ -566,8 +611,11 @@ async function listTree(vaultUrl, options = {}) {
         usedInfinity = true;
       } else if (res.status === 401) {
         throw new WebdavError("WebDAV 认证失败（401）", 401);
-      } else if (depth === "infinity" || !INFINITY_REJECT.has(res.status)) {
-        throw new WebdavError("WebDAV 目录读取失败（HTTP " + res.status + "）", res.status);
+      } else {
+        if (INFINITY_REJECT.has(res.status)) session.infinityUnsupported = true;
+        if (depth === "infinity" || !INFINITY_REJECT.has(res.status)) {
+          throw new WebdavError("WebDAV 目录读取失败（HTTP " + res.status + "）", res.status);
+        }
       }
     } catch (e) {
       throw e;

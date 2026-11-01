@@ -1,3 +1,4 @@
+import { currentVaultId, readCoordinator } from "./read-coordinator.js";
 import { markSentOp } from "./echo-guard.js";
 import {
   bufferWrite,
@@ -129,44 +130,37 @@ export function createFsPromises(metadataCache, contentCache, transport) {
       }
 
       if (result === null) {
-        const pendingBatch = readAhead.inFlightBatchFor(resolved);
-
-        if (pendingBatch) {
-          await pendingBatch;
-          result = contentCache.get(resolved);
+        const vaultId = currentVaultId();
+        const coordinator = readCoordinator(contentCache, vaultId);
+        const entry = coordinator.claim(resolved);
+        if (entry.owner) {
+          // Claim the demanded path before neighbours so another producer cannot duplicate it.
+          if (isTextPath(resolved) && !redirected) readAhead.fetchAround(resolved);
+          const load = async () => {
+            const cacheable = wantText && isCacheablePath(resolved) && !redirected;
+            const cachedEntry = cacheable ? await getCachedEntry(resolved, vaultId) : null;
+            let content;
+            try {
+              content = await transport.readFile(resolved, cacheable ? "utf8" : encoding, cachedEntry?.etag || "");
+            } catch (e) {
+              if (redirected && e.code === "ENOENT") content = await transport.readFile(path, encoding);
+              else throw e;
+            }
+            if (content === null && cachedEntry) content = cachedEntry.body;
+            else if (cacheable && typeof content === "string") {
+              putCachedEntry(resolved, transport.lastEtag(resolved), content, vaultId).catch(() => {});
+            }
+            return content;
+          };
+          load().then(entry.resolve, entry.reject);
         }
-      }
-
-      if (result === null) {
-        if (isTextPath(resolved) && !redirected) {
-          readAhead.fetchAround(resolved);
-        }
-
-        const pathUpdatesBefore = contentCache.pathUpdates(resolved);
-
-        // 插件 / 主题 / snippets 是"装好的代码"，跨会话复用本地持久缓存：
-        // 先带 If-None-Match，服务器回 304 就不必重新下载正文（远程模式启动明显更慢的主因）。
-        const cacheable = wantText && isCacheablePath(resolved) && !redirected;
-        const cachedEntry = cacheable ? await getCachedEntry(resolved, window.__currentVaultId || '') : null;
-
         try {
-          result = await transport.readFile(resolved, encoding, cachedEntry ? cachedEntry.etag : "");
-        } catch (e) {
-          if (redirected && e.code === "ENOENT") {
-            result = await transport.readFile(path, encoding);
-          } else {
-            throw e;
-          }
+          result = await entry.promise;
+        } catch (error) {
+          // A speculative failure must not turn a normal read into a failed read.
+          if (entry.owner) throw error;
+          return this.readFile(path, encoding);
         }
-
-        if (result === null && cachedEntry) {
-          // 304：正文未变化，直接用缓存内容
-          result = cachedEntry.body;
-        } else if (cacheable && typeof result === "string") {
-          putCachedEntry(resolved, transport.lastEtag(resolved), result, window.__currentVaultId || '').catch(() => {});
-        }
-
-        contentCache.setFromServer(resolved, result, pathUpdatesBefore);
       }
 
       // Apply registered read transforms (e.g., patching synced config files).

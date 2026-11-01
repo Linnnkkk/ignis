@@ -98,6 +98,11 @@ export class MetadataCache {
     return [...this._entries.keys()];
   }
 
+  // Synchronous selection can stop early without copying the full vault tree.
+  iterateKeys() {
+    return this._entries.keys();
+  }
+
   toStat(path) {
     const meta = this.get(path);
 

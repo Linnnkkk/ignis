@@ -25,6 +25,8 @@ const {
   supersedePendingSubtree,
 } = writeCoalescer;
 const bootstrapCache = require("../cache");
+const { backendForPath } = require("../webdav/registry");
+const { runBackgroundRead } = require("../webdav/background-reads");
 
 // Coalesced writes must travel the same dispatcher as the routes, otherwise a
 // write to a mounted WebDAV vault lands on the empty mount point instead.
@@ -695,7 +697,11 @@ router.post("/batch-read", async (req, res) => {
           return;
         }
 
-        const data = await fs.promises.readFile(resolved, "utf-8");
+        const remote = req.body?.background === true ? backendForPath(resolved) : null;
+        const read = () => fs.promises.readFile(resolved, "utf-8");
+        const data = remote
+          ? await runBackgroundRead(remote.backend, read)
+          : await read();
         files[relPath] = data;
       } catch {
         // Skip unreadable files silently. The client falls back to a

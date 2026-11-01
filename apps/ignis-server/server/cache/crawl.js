@@ -109,15 +109,27 @@ async function crawlVaultTree(vaultId, vaultPath) {
     return walkTree(vaultPath);
   }
 
-  const listed = await remote.backend.listTree({
-    isIgnored: (rel) => watcher.isIgnoredPath(rel),
-  });
+  // Share the complete in-progress snapshot with the remote watcher. Filter
+  // locally so ignore callbacks do not split otherwise identical DAV scans.
+  const listed = await remote.backend.listTree();
 
   if (listed.stats?.truncated) {
     throw new Error("WebDAV 目录扫描被截断，无法生成完整快照");
   }
 
-  return { tree: listed.tree, dirMtimes: listed.dirMtimes };
+  const tree = {};
+  const dirMtimes = {};
+  const ignored = (rel) => {
+    const segments = rel.split("/");
+    return segments.some((_, i) => watcher.isIgnoredPath(segments.slice(0, i + 1).join("/")));
+  };
+  for (const [rel, meta] of Object.entries(listed.tree)) {
+    if (!ignored(rel)) tree[rel] = meta;
+  }
+  for (const [rel, stamp] of Object.entries(listed.dirMtimes || {})) {
+    if (!rel || !ignored(rel)) dirMtimes[rel] = stamp;
+  }
+  return { tree, dirMtimes };
 }
 
 async function crawlVault(vaultId, vaultPath) {

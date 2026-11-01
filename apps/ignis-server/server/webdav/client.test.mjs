@@ -1,4 +1,5 @@
-import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
+import { EventEmitter } from "events";
 import { createRequire } from "module";
 import http from "http";
 
@@ -352,6 +353,163 @@ describe("crawl strategy", () => {
     for (const depth of ["auto", "depth1"]) {
       await expect(listTree(base, Object.assign({ depth, maxDirectories: 1 }, creds))).rejects.toThrow(/截断/);
     }
+  });
+});
+
+// Deterministic transport doubles: no listener or real WebDAV service is used.
+function mockPropfind(reply) {
+  return vi.spyOn(http, "request").mockImplementation((options, onResponse) => {
+    const req = new EventEmitter();
+    req.setTimeout = () => {};
+    req.write = () => {};
+    req.end = () => queueMicrotask(() => {
+      const answer = reply(options);
+      if (answer instanceof Error) return req.emit("error", answer);
+      const res = new EventEmitter();
+      res.statusCode = answer.status ?? 207;
+      res.headers = {};
+      res.destroy = () => {};
+      onResponse(res);
+      res.emit("data", Buffer.from(answer.body ?? scanXml));
+      res.emit("end");
+    });
+    return req;
+  });
+}
+const scanXml = '<multistatus><response><href>/dav/a.md</href><propstat><prop><resourcetype/><getcontentlength>3</getcontentlength></prop><status>HTTP/1.1 200 OK</status></propstat></response></multistatus>';
+const mockBase = "http://mock.invalid/dav/";
+
+describe("session tree scans", () => {
+  it("shares concurrent complete scans but never caches completed trees", async () => {
+    const transport = mockPropfind(() => ({}));
+    const session = {};
+    try {
+      const scans = await Promise.all(Array.from({ length: 8 }, () => listTree(mockBase, { session, ...creds })));
+      expect(transport).toHaveBeenCalledTimes(1); // 8 scans -> 1 (87.5% fewer requests)
+      expect(scans.every((scan) => scan === scans[0])).toBe(true);
+      await listTree(mockBase, { session, ...creds });
+      expect(transport).toHaveBeenCalledTimes(2);
+    } finally { transport.mockRestore(); }
+  });
+
+  it("clears rejected tasks so transport and HTTP errors can retry", async () => {
+    for (const failure of [new Error("offline"), { status: 503 }]) {
+      let fail = true;
+      const transport = mockPropfind(() => fail ? failure : {});
+      const options = { session: {}, ...creds };
+      try {
+        const results = await Promise.allSettled([listTree(mockBase, options), listTree(mockBase, options)]);
+        expect(results.map((result) => result.status)).toEqual(["rejected", "rejected"]);
+        expect(transport).toHaveBeenCalledTimes(1);
+        fail = false;
+        expect((await listTree(mockBase, options)).tree["a.md"].size).toBe(3);
+        expect(transport).toHaveBeenCalledTimes(2);
+      } finally { transport.mockRestore(); }
+    }
+  });
+
+  it("uses options ownership when no session is supplied", async () => {
+    const transport = mockPropfind(() => ({}));
+    const options = { ...creds };
+    try {
+      await Promise.all([listTree(mockBase, options), listTree(mockBase, options),
+        listTree(mockBase, { ...creds })]);
+      expect(transport).toHaveBeenCalledTimes(2);
+    } finally { transport.mockRestore(); }
+  });
+
+  it("does not remember transient or authentication failures as unsupported Infinity", async () => {
+    for (const status of [401, 500, 503]) {
+      const depths = [];
+      const transport = mockPropfind((options) => {
+        depths.push(options.headers.Depth);
+        return { status };
+      });
+      const options = { session: {} };
+      try {
+        await expect(listTree(mockBase, options)).rejects.toMatchObject({ status });
+        await expect(listTree(mockBase, options)).rejects.toMatchObject({ status });
+        expect(depths).toEqual(["infinity", "infinity"]);
+      } finally { transport.mockRestore(); }
+    }
+  });
+
+  it("keeps explicit Infinity requests strict even after an unsupported probe", async () => {
+    const transport = mockPropfind((options) => options.headers.Depth === "infinity" ? { status: 409 } : {});
+    const session = {};
+    try {
+      await listTree(mockBase, { session });
+      await expect(listTree(mockBase, { session, depth: "infinity" })).rejects.toMatchObject({ status: 409 });
+      await expect(listTree(mockBase, { session, depth: "depth1", maxEntries: 0 })).rejects.toThrow(/截断/);
+    } finally { transport.mockRestore(); }
+  });
+
+  it("isolates owners, credentials and configuration changes without URL keys", async () => {
+    const transport = mockPropfind(() => ({}));
+    const session = {};
+    try {
+      await Promise.all([
+        listTree(mockBase, { session, ...creds }),
+        listTree(mockBase, { session: {}, ...creds }),
+        listTree(mockBase, { session, ...creds, password: "different" }),
+      ]);
+      expect(transport).toHaveBeenCalledTimes(3);
+      expect(new Set(transport.mock.calls.map(([options]) => options.headers.Authorization)).size).toBe(2);
+    } finally { transport.mockRestore(); }
+  });
+
+  it("separates scan options and preserves ignore, depth and entry limits", async () => {
+    const transport = mockPropfind(() => ({}));
+    const session = {};
+    const ignored = () => true;
+    try {
+      const results = await Promise.allSettled([
+        listTree(mockBase, { session }),
+        listTree(mockBase, { session, isIgnored: ignored }),
+        listTree(mockBase, { session, maxEntries: 0 }),
+        listTree(mockBase, { session, maxDepth: -1 }),
+        listTree(mockBase, { session, maxDirectories: 1 }),
+        listTree(mockBase, { session, depth: "depth1" }),
+        listTree(mockBase, { session, concurrency: 2 }),
+      ]);
+      expect(transport).toHaveBeenCalledTimes(7);
+      expect(results[0].value.tree["a.md"]).toBeTruthy();
+      expect(results[1].value.tree).toEqual({});
+      expect(results[2].status).toBe("rejected");
+      expect(results[3].status).toBe("rejected");
+    } finally { transport.mockRestore(); }
+  });
+
+  it.each([400, 403, 405, 409, 422, 501])("remembers explicit Infinity rejection %s only for its session/configuration", async (status) => {
+    const depths = [];
+    const transport = mockPropfind((options) => {
+      depths.push(options.headers.Depth);
+      return options.headers.Depth === "infinity" ? { status } : {};
+    });
+    const session = {};
+    try {
+      expect((await listTree(mockBase, { session })).stats.mode).toBe("depth1");
+      await listTree(mockBase, { session });
+      expect(depths).toEqual(["infinity", "1", "1"]); // repeat scan saves one rejected probe
+      await listTree(mockBase, { session: {} });
+      expect(depths.slice(-2)).toEqual(["infinity", "1"]);
+      await listTree(mockBase, { session, password: "changed" });
+      expect(depths.slice(-2)).toEqual(["infinity", "1"]);
+    } finally { transport.mockRestore(); }
+  });
+
+  it.each(["/dav/", "/dav/private/"])("fails on Depth1 403 at %s, including remembered fallback", async (forbidden) => {
+    const directoryXml = scanXml.replace("/dav/a.md", "/dav/private/").replace("<resourcetype/>", "<resourcetype><collection/></resourcetype>");
+    const transport = mockPropfind((options) => {
+      if (options.headers.Depth === "infinity" || options.path === forbidden) return { status: 403 };
+      return { body: directoryXml };
+    });
+    const options = { session: {} };
+    try {
+      await expect(listTree(mockBase, options)).rejects.toMatchObject({ status: 403 });
+      await expect(listTree(mockBase, options)).rejects.toMatchObject({ status: 403 });
+      expect(transport.mock.calls.filter(([opts]) => opts.headers.Depth === "infinity")).toHaveLength(1);
+    } finally { transport.mockRestore(); }
   });
 });
 

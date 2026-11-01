@@ -353,9 +353,11 @@ const server = app.listen(config.port, config.host, async () => {
     try {
       // chokidar on the empty mount point would never fire, so start the
       // poller instead of the filesystem watcher for these vaults.
-      await remoteWatcher.start(vaultId, backend, {
+      // Register synchronously, then let bootstrap join the same pending scan.
+      // Awaiting here serializes two otherwise identical complete DAV scans.
+      remoteWatcher.start(vaultId, backend, {
         intervalMs: Number(process.env.VITREUS_WEBDAV_POLL_MS) || undefined,
-      });
+      }).catch((e) => console.warn(`[webdav] Could not seed poller for ${vaultId}:`, e.message));
       console.log(`[webdav] Polling vault ${vaultId} (${dir}) for external changes`);
     } catch (e) {
       console.warn(`[webdav] Could not start poller for ${vaultId}:`, e.message);

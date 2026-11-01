@@ -1,5 +1,6 @@
 // Fetches uncached notes in one batch alongside a content-cache miss.
 
+import { currentVaultId, readCoordinator } from "./read-coordinator.js";
 import { normalize } from "../util/path.js";
 import {
   MAX_FILE_BYTES,
@@ -8,7 +9,7 @@ import {
   isTextPath,
 } from "./indexer-prefetch.js";
 
-const READ_AHEAD_FILES = 49;
+const READ_AHEAD_FILES = 4;
 
 function parentDir(path) {
   const slash = path.lastIndexOf("/");
@@ -17,7 +18,6 @@ function parentDir(path) {
 }
 
 export function createReadAhead(metadataCache, contentCache) {
-  const inFlightBatchByPath = new Map();
   let inFlightBytes = 0;
   let roomNeededForLastSkippedBatch = 0;
 
@@ -28,7 +28,7 @@ export function createReadAhead(metadataCache, contentCache) {
   function isCandidate(path, missedPath) {
     if (
       path === missedPath ||
-      inFlightBatchByPath.has(path) ||
+      readCoordinator(contentCache).pending(path) ||
       contentCache.has(path) ||
       !isTextPath(path) ||
       isPluginAsset(path)
@@ -51,7 +51,7 @@ export function createReadAhead(metadataCache, contentCache) {
     const sameFolder = [];
     const elsewhere = [];
 
-    for (const path of metadataCache.keys()) {
+    for (const path of metadataCache.iterateKeys()) {
       if (sameFolder.length >= READ_AHEAD_FILES) {
         break;
       }
@@ -71,7 +71,7 @@ export function createReadAhead(metadataCache, contentCache) {
   }
 
   function inFlightBatchFor(path) {
-    return inFlightBatchByPath.get(normalize(path)) || null;
+    return readCoordinator(contentCache).pending(normalize(path));
   }
 
   function fetchAround(path) {
@@ -97,32 +97,23 @@ export function createReadAhead(metadataCache, contentCache) {
     roomNeededForLastSkippedBatch = 0;
     inFlightBytes += bytes;
 
-    const pathUpdatesBefore = new Map(
-      paths.map((p) => [p, contentCache.pathUpdates(p)]),
-    );
-
-    const batch = fetchBatch(window.__currentVaultId, paths)
-      .then((result) => {
-        for (const [p, content] of Object.entries(result.files || {})) {
-          if (typeof content === "string" && pathUpdatesBefore.has(p)) {
-            contentCache.setFromServer(p, content, pathUpdatesBefore.get(p));
-          }
-        }
-      })
-      .catch(() => {})
-      .finally(() => {
-        inFlightBytes -= bytes;
-
-        for (const p of paths) {
-          if (inFlightBatchByPath.get(p) === batch) {
-            inFlightBatchByPath.delete(p);
-          }
-        }
-      });
-
+    const vaultId = currentVaultId();
+    const coordinator = readCoordinator(contentCache, vaultId);
     for (const p of paths) {
-      inFlightBatchByPath.set(p, batch);
+      const entry = coordinator.claim(p);
+      const size = metadataCache.get(p).size;
+      if (!entry.owner) { inFlightBytes -= size; continue; }
+      // Individual responses prevent a slow neighbour from delaying a demanded note.
+      coordinator.background(1, () => fetchBatch(vaultId, [p], { background: true }))
+        .then((result) => {
+          const content = result.files?.[p];
+          if (typeof content !== "string") throw new Error("batch-read missing file: " + p);
+          entry.resolve(content);
+        })
+        .catch(entry.reject)
+        .finally(() => { inFlightBytes -= size; });
     }
+
   }
 
   return { inFlightBatchFor, fetchAround };

@@ -121,6 +121,33 @@ describe("prefetchVaultContent fetching", () => {
 });
 
 describe("prefetchVaultContent parallel batching", () => {
+  it("runs one four-file background batch while preserving six 50-file priority workers", async () => {
+    for (const priority of [false, true]) {
+      const holds = [];
+      const bodies = [];
+      globalThis.fetch = vi.fn((url, init) => {
+        bodies.push(JSON.parse(init.body));
+        return new Promise((resolve) => holds.push(() => resolve(answer(init))));
+      });
+      const tree = Object.fromEntries(Array.from({ length: priority ? 301 : 9 }, (_, i) => [
+        priority ? `.obsidian/config${i}.json` : `Note${i}.md`,
+        { type: "file", size: 10 },
+      ]));
+      const result = prefetchVaultContent("v", tree, makeCache());
+      await vi.waitFor(() => expect(bodies.length).toBe(priority ? 6 : 1));
+      expect(bodies.every((body) => body.paths.length === (priority ? 50 : 4))).toBe(true);
+      expect(bodies.every((body) => body.background === (priority ? undefined : true))).toBe(true);
+      let released = 0;
+      const done = priority ? result.priority : result.bulk;
+      let finished = false;
+      done.then(() => { finished = true; });
+      while (!finished) {
+        while (released < holds.length) holds[released++]();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      }
+      await result.bulk;
+    }
+  });
   it("fetches every file across multiple batches and caches each exactly once", async () => {
     const many = {};
 
@@ -132,8 +159,8 @@ describe("prefetchVaultContent parallel batching", () => {
     const result = prefetchVaultContent("v", many, cache);
     await result.bulk;
 
-    // 120 files / 50 per batch = 3 batches; each path is fetched once and cached.
-    expect(fetchCalls.length).toBe(3);
+    // Background uses four-file batches with one worker.
+    expect(fetchCalls.length).toBe(30);
 
     const allPaths = fetchCalls.flat();
     expect(allPaths.length).toBe(120);
@@ -161,7 +188,7 @@ describe("prefetchVaultContent parallel batching", () => {
     await vi.runAllTimersAsync();
 
     await expect(result.bulk).resolves.toBeUndefined();
-    expect(globalThis.fetch).toHaveBeenCalledTimes(4);
+    expect(globalThis.fetch).toHaveBeenCalledTimes(31);
     expect(cache.store.size).toBe(120);
   });
 
@@ -186,7 +213,7 @@ describe("prefetchVaultContent parallel batching", () => {
 
     await expect(result.bulk).resolves.toBeUndefined();
     expect(failingAttempts).toBe(4);
-    expect(cache.store.size).toBe(100);
+    expect(cache.store.size).toBe(146);
     expect(cache.store.has("Note0.md")).toBe(true);
     expect(cache.store.has("Note50.md")).toBe(false);
     expect(cache.store.has("Note149.md")).toBe(true);

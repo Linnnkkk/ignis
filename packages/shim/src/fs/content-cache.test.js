@@ -37,6 +37,33 @@ describe("ContentCache size accounting", () => {
 // -- LRU eviction ------------------------------------------------------
 
 describe("ContentCache LRU eviction", () => {
+  it("uses actual read order even when the clock does not advance", () => {
+    vi.spyOn(Date, "now").mockReturnValue(1000);
+    try {
+      const cache = new ContentCache(2);
+      cache.set("a", "a");
+      cache.set("b", "b");
+      cache.get("/a/");
+      cache.set("c", "c");
+      expect(cache.has("a")).toBe(true);
+      expect(cache.has("b")).toBe(false);
+      expect(cache.currentBytes).toBe(2);
+    } finally { vi.restoreAllMocks(); }
+  });
+
+  it("retained entries recover their original age when released", () => {
+    const cache = new ContentCache(3);
+    let retained = true;
+    cache.retainWhile(path => path === "a" && retained);
+    cache.set("a", "a"); cache.set("b", "b"); cache.set("c", "c");
+    cache.set("d", "d");
+    expect(cache.has("b")).toBe(false);
+    retained = false;
+    cache.set("e", "e");
+    expect(cache.has("a")).toBe(false);
+    expect(cache.currentBytes).toBe(3);
+    expect(cache.pathUpdates("a")).toBe(1);
+  });
   it("evicts the least-recently-accessed entry when full", () => {
     let now = 1000;
     vi.spyOn(Date, "now").mockImplementation(() => now++);

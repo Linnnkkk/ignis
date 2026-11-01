@@ -73,6 +73,7 @@ class WebdavBackend {
     this.insecure = Boolean(options.insecure);
     this.timeout = options.timeout || 20000;
     this._auth = authHeader(this.username, this.password);
+    this._readFiles = new Map();
   }
 
   // Vault-relative path -> absolute URL. Each segment is percent-encoded so
@@ -208,31 +209,49 @@ class WebdavBackend {
     return out;
   }
 
+  // Detach reads before changing a resource or collection. Existing callers may
+  // finish their GET, but later readers must start a fresh one.
+  detachReads(...rels) {
+    for (const rel of rels) {
+      const target = this.urlFor(rel);
+      const prefix = target.endsWith("/") ? target : target + "/";
+      for (const key of this._readFiles.keys()) {
+        if (key === target || key.startsWith(prefix)) this._readFiles.delete(key);
+      }
+    }
+  }
+
   async readFile(rel, encoding) {
-    const res = await request("GET", this.urlFor(rel), {
-      headers: this.headers(),
-      timeout: this.timeout,
-      insecure: this.insecure,
-      maxBytes: 256 * 1024 * 1024,
-    });
+    const target = this.urlFor(rel);
+    let pending = this._readFiles.get(target);
+    if (!pending) {
+      pending = (async () => {
+        try {
+          const res = await request("GET", target, {
+            headers: this.headers(),
+            timeout: this.timeout,
+            insecure: this.insecure,
+            maxBytes: 256 * 1024 * 1024,
+          });
 
-    if (res.status === 404) {
-      throw mapError(404, "readFile");
+          if (res.status !== 200 && res.status !== 206) {
+            throw mapError(res.status, "readFile");
+          }
+          return res.body;
+        } finally {
+          // A detached GET must not remove a newer GET for the same path.
+          if (this._readFiles.get(target) === pending) this._readFiles.delete(target);
+        }
+      })();
+      this._readFiles.set(target, pending);
     }
-
-    if (res.status === 401 || res.status === 403) {
-      throw mapError(res.status, "readFile");
-    }
-
-    if (res.status !== 200 && res.status !== 206) {
-      throw mapError(res.status, "readFile");
-    }
-
+    const body = await pending;
     if (encoding === "utf8" || encoding === "utf-8") {
-      return res.body.toString("utf8");
+      return body.toString("utf8");
     }
 
-    return res.body;
+    // Keep each caller's mutable Buffer independent, as separate GETs were.
+    return Buffer.from(body);
   }
 
   // A single bounded GET binds the content to its HTTP entity tag. Weak or
@@ -249,6 +268,7 @@ class WebdavBackend {
     if (!create && (typeof etag !== "string" || !/^"[\x21\x23-\x7e\x80-\xff]*"$/.test(etag))) {
       throw Object.assign(new Error("A strong WebDAV ETag is required for safe writes"), { code: "UNSUPPORTED" });
     }
+    this.detachReads(rel);
     const res = await request("PUT", this.urlFor(rel), {
       headers: this.headers({ "Content-Type": "text/markdown; charset=utf-8",
         ...(create ? { "If-None-Match": "*" } : { "If-Match": etag }) }),
@@ -313,6 +333,7 @@ class WebdavBackend {
   // same data in one round-trip.
   async listTree(options = {}) {
     return listTree(this.origin + this.basePath, {
+      session: this,
       username: this.username,
       password: this.password,
       insecure: this.insecure,
@@ -331,6 +352,7 @@ class WebdavBackend {
       ? data
       : Buffer.from(String(data), encoding === "binary" ? "binary" : "utf8");
 
+    this.detachReads(rel);
     const res = await request("PUT", this.urlFor(rel), {
       headers: this.headers({ "Content-Type": "application/octet-stream" }),
       body,
@@ -347,6 +369,7 @@ class WebdavBackend {
   // atomic; callers that care about durability must serialise through the
   // existing coalescer.
   async appendFile(rel, data, encoding) {
+    this.detachReads(rel);
     let existing = Buffer.alloc(0);
 
     try {
@@ -365,6 +388,7 @@ class WebdavBackend {
   }
 
   async mkdir(rel) {
+    this.detachReads(rel);
     const res = await request("MKCOL", this.urlFor(rel), {
       headers: this.headers(),
       timeout: this.timeout,
@@ -392,6 +416,7 @@ class WebdavBackend {
   }
 
   async rename(fromRel, toRel_) {
+    this.detachReads(fromRel, toRel_);
     const res = await request("MOVE", this.urlFor(fromRel), {
       headers: this.headers({
         Destination: this.urlFor(toRel_),
@@ -414,6 +439,7 @@ class WebdavBackend {
   }
 
   async copyFile(fromRel, toRel_) {
+    this.detachReads(toRel_);
     const res = await request("COPY", this.urlFor(fromRel), {
       headers: this.headers({
         Destination: this.urlFor(toRel_),
@@ -442,6 +468,7 @@ class WebdavBackend {
   }
 
   async unlink(rel) {
+    this.detachReads(rel);
     const res = await request("DELETE", this.urlFor(rel), {
       headers: this.headers(),
       timeout: this.timeout,
@@ -460,6 +487,7 @@ class WebdavBackend {
   }
 
   async rmdir(rel) {
+    this.detachReads(rel);
     const children = await this.readdir(rel);
     if (children.length > 0) {
       const err = new Error("ENOTEMPTY: directory not empty");
@@ -472,6 +500,7 @@ class WebdavBackend {
   }
 
   async rm(rel, options = {}) {
+    this.detachReads(rel);
     if (options.recursive) {
       await this.unlink(rel);
       return;
@@ -494,6 +523,7 @@ class WebdavBackend {
   }
 
   async utimes(rel, atime, mtime) {
+    this.detachReads(rel);
     const stamp = new Date(mtime instanceof Date ? mtime : mtime * 1000).toUTCString();
     const body =
       '<?xml version="1.0" encoding="utf-8"?>' +

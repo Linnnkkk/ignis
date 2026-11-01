@@ -2,6 +2,7 @@
 // The priority slice is awaited and gates boot; the bulk slice streams afterward without blocking it.
 
 import { isCacheablePath, readCachedAsset } from "./persistent-cache.js";
+import { readCoordinator } from "./read-coordinator.js";
 
 const TEXT_EXTENSIONS = new Set([
   ".md",
@@ -174,11 +175,11 @@ function selectPrefetchTargets(tree, totalBudget) {
   return { priority, bulk };
 }
 
-export async function fetchBatch(vaultId, paths) {
+export async function fetchBatch(vaultId, paths, options = {}) {
   const res = await fetch("/api/fs/batch-read", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ vault: vaultId, paths }),
+    body: JSON.stringify({ vault: vaultId, paths, ...(options.background ? { background: true } : {}) }),
   });
 
   if (!res.ok) {
@@ -188,16 +189,16 @@ export async function fetchBatch(vaultId, paths) {
   return res.json();
 }
 
-async function fetchBatchWithRetries(vaultId, paths) {
+async function fetchBatchWithRetries(vaultId, paths, options) {
   for (const delay of RETRY_DELAYS_MS) {
     try {
-      return await fetchBatch(vaultId, paths);
+      return await fetchBatch(vaultId, paths, options);
     } catch {
       await new Promise((resolve) => setTimeout(resolve, delay));
     }
   }
 
-  return fetchBatch(vaultId, paths);
+  return fetchBatch(vaultId, paths, options);
 }
 
 async function runBatches(vaultId, slice, contentCache, label, onProgress) {
@@ -205,6 +206,10 @@ async function runBatches(vaultId, slice, contentCache, label, onProgress) {
     return;
   }
 
+  const background = label === "bulk";
+  const batchSize = background ? 4 : BATCH_SIZE;
+  const concurrency = background ? 1 : BATCH_CONCURRENCY;
+  const coordinator = readCoordinator(contentCache, vaultId);
   const t0 = Date.now();
   let cached = 0;
   let received = 0;
@@ -221,10 +226,16 @@ async function runBatches(vaultId, slice, contentCache, label, onProgress) {
   async function assetWorker() {
     while (assetCursor < assets.length) {
       const file = assets[assetCursor++];
-      const updatesBefore = contentCache.pathUpdates(file.path);
+      const entry = coordinator.claim(file.path);
       try {
-        const content = await readCachedAsset(vaultId, file.path);
-        if (contentCache.setFromServer(file.path, content, updatesBefore)) cached++;
+        if (entry.owner) {
+          try {
+            const load = () => readCachedAsset(vaultId, file.path);
+            entry.resolve(await (background ? coordinator.background(1, load) : load()));
+          } catch (error) { entry.reject(error); }
+        }
+        await entry.promise;
+        cached++;
         received += file.size;
         if (onProgress) onProgress(received, slice.bytes);
       } catch {
@@ -235,14 +246,14 @@ async function runBatches(vaultId, slice, contentCache, label, onProgress) {
   }
 
   await Promise.all(Array.from(
-    { length: Math.min(BATCH_CONCURRENCY, assets.length) },
+    { length: Math.min(concurrency, assets.length) },
     () => assetWorker(),
   ));
 
   const batches = [];
 
-  for (let i = 0; i < batchFiles.length; i += BATCH_SIZE) {
-    batches.push(batchFiles.slice(i, i + BATCH_SIZE));
+  for (let i = 0; i < batchFiles.length; i += batchSize) {
+    batches.push(batchFiles.slice(i, i + batchSize));
   }
 
   let cursor = 0;
@@ -250,31 +261,24 @@ async function runBatches(vaultId, slice, contentCache, label, onProgress) {
   async function worker() {
     while (cursor < batches.length) {
       const batch = batches[cursor++];
-      const pathUpdatesBefore = new Map(
-        batch.map((f) => [f.path, contentCache.pathUpdates(f.path)]),
-      );
-
-      let result;
-
-      try {
-        result = await fetchBatchWithRetries(
-          vaultId,
-          batch.map((f) => f.path),
-        );
-      } catch (e) {
-        console.warn(`[ignis] Prefetch ${label} batch failed:`, e.message);
-        continue;
-      }
-
-      for (const [path, content] of Object.entries(result.files || {})) {
-        if (
-          typeof content === "string" &&
-          pathUpdatesBefore.has(path) &&
-          contentCache.setFromServer(path, content, pathUpdatesBefore.get(path))
-        ) {
-          cached++;
+      const entries = batch.map((file) => ({ file, entry: coordinator.claim(file.path) }));
+      const owned = entries.filter(({ entry }) => entry.owner);
+      if (owned.length) {
+        try {
+          const load = () => fetchBatchWithRetries(vaultId, owned.map(({ file }) => file.path), { background });
+          const result = await (background ? coordinator.background(owned.length, load) : load());
+          for (const { file, entry } of owned) {
+            const content = result.files?.[file.path];
+            if (typeof content === "string") entry.resolve(content);
+            else entry.reject(new Error("batch-read missing file: " + file.path));
+          }
+        } catch (e) {
+          for (const { entry } of owned) entry.reject(e);
+          console.warn(`[ignis] Prefetch ${label} batch failed:`, e.message);
         }
       }
+      const settled = await Promise.allSettled(entries.map(({ entry }) => entry.promise));
+      cached += settled.filter((result) => result.status === "fulfilled").length;
 
       if (onProgress) {
         for (const f of batch) {
@@ -286,7 +290,7 @@ async function runBatches(vaultId, slice, contentCache, label, onProgress) {
     }
   }
 
-  const workerCount = Math.max(1, Math.min(BATCH_CONCURRENCY, batches.length));
+  const workerCount = Math.max(1, Math.min(concurrency, batches.length));
   await Promise.all(Array.from({ length: workerCount }, () => worker()));
 
   const ms = Date.now() - t0;

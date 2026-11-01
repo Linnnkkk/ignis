@@ -5,7 +5,7 @@ const DEFAULT_MAX_SIZE = 50 * 1024 * 1024; // 50 MB
 
 export class ContentCache {
   constructor(maxSize = DEFAULT_MAX_SIZE) {
-    this._cache = new Map(); // path -> { data, size, accessedAt }
+    this._cache = new Map(); // oldest -> newest path -> { data, size }
     this._currentSize = 0;
     this._maxSize = maxSize;
     this._pathUpdates = new Map(); // path -> counter of times content was set or dropped
@@ -31,9 +31,11 @@ export class ContentCache {
   }
 
   get(path) {
-    const entry = this._cache.get(this._normalize(path));
+    const norm = this._normalize(path);
+    const entry = this._cache.get(norm);
     if (entry) {
-      entry.accessedAt = Date.now();
+      this._cache.delete(norm);
+      this._cache.set(norm, entry);
       return entry.data;
     }
 
@@ -109,7 +111,7 @@ export class ContentCache {
       }
     }
 
-    this._cache.set(norm, { data, size, accessedAt: Date.now() });
+    this._cache.set(norm, { data, size });
     this._currentSize += size;
   }
 
@@ -127,23 +129,15 @@ export class ContentCache {
   }
 
   _evictOne() {
-    let oldest = null;
-    let oldestTime = Infinity;
-
-    for (const [key, entry] of this._cache) {
-      if (entry.accessedAt < oldestTime && !this._isRetained(key)) {
-        oldest = key;
-        oldestTime = entry.accessedAt;
+    // Map order is least to most recently used. Retention is evaluated here
+    // because a pending write can become confirmed without touching this cache.
+    for (const key of this._cache.keys()) {
+      if (!this._isRetained(key)) {
+        this._remove(key);
+        return true;
       }
     }
-
-    if (oldest === null) {
-      return false;
-    }
-
-    this._remove(oldest);
-
-    return true;
+    return false;
   }
 
   _normalize(p) {
