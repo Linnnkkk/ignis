@@ -81,3 +81,25 @@ new visible with backoff ≈ 9.6 MB; new hidden 0.
 - A failed first crawl makes queued writes wait up to 30 s, then proceed unchecked.
 - Mirror is kept when WebDAV is disabled (so re-enabling is warm); not size-capped beyond
   16 MB per file.
+
+## Follow-up: "Loading plugins..." on a slow link (v68–v73)
+
+On-device diagnostics (temporary, removed in v73) showed the Obsidian splash phase is
+community plugins enabled one by one, and all adapter operations share Obsidian's
+serial `FileSystemAdapter.queue`. Off the LAN, each plugin settings save
+(`write` → `utimes`) cost several remote round trips inside that queue:
+recursive mkdir issued one MKCOL (405) per path segment, the first write PUT
+synchronously plus an ETag PROPFIND, and utimes waited for the write to reach the
+server before a PROPPATCH that Synology ignores. obsidian-tasks rewrites
+`.obsidian/types.json` ~10 times per launch, so it alone showed ~4 s.
+
+Fixes: mkdir answers EEXIST for directories in the mirror; writeFile answers after
+the PUT and records the ETag in the background; utimes on a mounted vault answers
+from local state and runs flush + PROPPATCH in order behind the path's writes; shim
+`fs.promises.utimes` no longer awaits the server touch (validation and local
+metadata stay synchronous).
+
+Same phone, same vault, off the LAN: phase 11.6 s (v70) → 7.9 s (v71) → 3.4 s (v72);
+obsidian-tasks 4.5 s → 0.07 s; queued slow tasks 7.4 s → 0.8 s. Remaining: plugin
+compile ≈2.1 s (components 12 MB ≈1.4 s; eval'd code gets no code cache) and
+lifeos-pro onload CPU ≈0.8 s. A code-cache approach was deferred by the user.
