@@ -343,6 +343,27 @@ describe("utimes variants", () => {
     expect(d.transport.utimes).toHaveBeenCalledWith("link.md", 7000, 8000);
   });
 
+  it("does not hold fs.promises.utimes for the round trip, yet still lands after the write", async () => {
+    const d = makeDeps(["slow.md"]);
+    const fs = createFsPromises(d.metadataCache, new ContentCache(), d.transport);
+    const gate = deferred();
+    d.transport.writeFile = vi.fn(() => gate.promise.then(() => ({ mtime: 5, size: 1 })));
+    enqueueWrite("slow.md", "x", "utf8");
+
+    await fs.utimes("slow.md", 1, 2);
+    expect(d.metadataCache.get("slow.md").mtime).toBe(2000);
+    expect(d.transport.utimes).not.toHaveBeenCalled();
+
+    gate.resolve();
+    await vi.waitFor(() => expect(d.transport.utimes).toHaveBeenCalledWith("slow.md", 1000, 2000));
+  });
+
+  it("still rejects fs.promises.utimes for a missing path", async () => {
+    const d = makeDeps([]);
+    const fs = createFsPromises(d.metadataCache, new ContentCache(), d.transport);
+    await expect(fs.utimes("ghost.md", 1, 1)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
   it("throws invalid times from the callback form", () => {
     const d = makeDeps(["callback.md"]);
     const callbacks = createFsCallbacks(

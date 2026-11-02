@@ -349,12 +349,16 @@ export function createFsPromises(metadataCache, contentCache, transport) {
       return realpathSync(path);
     },
 
+    // Validation and the local metadata update happen synchronously inside
+    // commitUtimes, so errors still reject here. The server touch is already
+    // ordered behind this path's writes; awaiting it would hold Obsidian's
+    // serial adapter queue for a full round trip after every settings save.
     async utimes(path, atime, mtime) {
-      await commitUtimes(path, atime, mtime);
+      commitUtimes(path, atime, mtime).catch(() => {});
     },
 
     async lutimes(path, atime, mtime) {
-      await commitUtimes(path, atime, mtime);
+      commitUtimes(path, atime, mtime).catch(() => {});
     },
 
     async chmod() {
