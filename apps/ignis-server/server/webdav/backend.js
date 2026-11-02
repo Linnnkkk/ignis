@@ -527,7 +527,17 @@ class WebdavBackend {
       if (this.mirror) this.mirror.deleteSubtree(key);
       throw mapError(res.status, "writeFile");
     }
-    await this._recordWrite(key, body, res);
+    // The PUT succeeded; learning the server's new ETag costs another round
+    // trip, so it happens after the caller is answered. Until then the path has
+    // no mirror entry and reads fall through to the server.
+    const record = this._recordWrite(key, body, res).catch(() => {});
+    this._pendingRecords = (this._pendingRecords || new Set()).add(record);
+    record.finally(() => this._pendingRecords.delete(record));
+  }
+
+  // Test helper and shutdown aid: wait for background write bookkeeping.
+  async settleRecords() {
+    await Promise.all(Array.from(this._pendingRecords || []));
   }
 
   // WebDAV has no append. Read-modify-write is the only option and it is not
@@ -559,6 +569,15 @@ class WebdavBackend {
   }
 
   async mkdir(rel) {
+    // A directory the latest listing (or this process) already knows needs no
+    // MKCOL round trip; recursive mkdir before every write would otherwise cost
+    // one request per path segment.
+    const known = this.mirror && this.mirror.get(String(rel || "").replace(/^\/+|\/+$/g, ""));
+    if (known && known.type === "directory") {
+      const err = new Error("EEXIST: directory exists");
+      err.code = "EEXIST";
+      throw err;
+    }
     await this._gate();
     this.detachReads(rel);
     const res = await request("MKCOL", this.urlFor(rel), {
@@ -568,6 +587,7 @@ class WebdavBackend {
     });
 
     if (res.status === 405) {
+      if (this.mirror) this.mirror.setDirectory(String(rel || "").replace(/^\/+|\/+$/g, ""), Date.now());
       // Already exists: Node's mkdir would throw EEXIST.
       const err = new Error("EEXIST: directory exists");
 
@@ -585,7 +605,7 @@ class WebdavBackend {
     if (res.status < 200 || res.status >= 300) {
       throw mapError(res.status, "mkdir");
     }
-    this._invalidate(rel);
+    if (this.mirror) this.mirror.setDirectory(String(rel || "").replace(/^\/+|\/+$/g, ""), Date.now());
   }
 
   // Drops mirror metadata for a changed path; the next stat asks the server
@@ -711,7 +731,6 @@ class WebdavBackend {
   async utimes(rel, atime, mtime) {
     await this._gate();
     this.detachReads(rel);
-    this._invalidate(rel);
     const stamp = new Date(mtime instanceof Date ? mtime : mtime * 1000).toUTCString();
     const body =
       '<?xml version="1.0" encoding="utf-8"?>' +

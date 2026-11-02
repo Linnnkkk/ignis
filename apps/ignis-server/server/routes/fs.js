@@ -620,6 +620,36 @@ router.post("/utimes", async (req, res) => {
   }
 
   try {
+    // A mounted WebDAV vault: waiting for the pending write to reach the server
+    // and then a PROPPATCH (which most servers ignore for getlastmodified) puts
+    // several remote round trips on Obsidian's serial adapter queue for every
+    // plugin settings save. Answer from local state and finish in order behind
+    // this path's writes.
+    if (backendForPath(resolved)) {
+      const buffered = getPending(resolved);
+      let size;
+      let ctime;
+      if (buffered) {
+        size = estimateSize(buffered.data, buffered.encoding);
+      } else {
+        const current = await fs.promises.stat(resolved);
+        if (current.isDirectory()) {
+          res.json({ type: "directory" });
+          return;
+        }
+        size = current.size;
+        ctime = creationTime(current);
+      }
+      const times = { size, mtime: Number(req.body.mtime), ctime: ctime || Number(req.body.mtime) };
+      res.json({ type: "file", ...times });
+      queuePathMutation(resolved, "utimes", async () => {
+        await flushPending(resolved);
+        await fs.promises.utimes(resolved, req.body.atime / 1000, req.body.mtime / 1000);
+      }).catch((e) => console.warn("[webdav] background utimes failed:", e.message));
+      applyToTree(req, { type: "modified", path: toRelative(req._vaultRoot, resolved), stat: times });
+      return;
+    }
+
     await flushPending(resolved);
     await fs.promises.utimes(
       resolved,

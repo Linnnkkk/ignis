@@ -178,6 +178,7 @@ describe("writes keep the mirror consistent", () => {
     const b = open();
     await b.listTree();
     await b.writeFile("notes/a.md", "alpha v2", "utf8");
+    await b.settleRecords();
     dav.reset();
     expect(await b.readFile("notes/a.md", "utf8")).toBe("alpha v2");
     expect((await b.stat("notes/a.md")).size).toBe(8);
@@ -193,6 +194,42 @@ describe("writes keep the mirror consistent", () => {
     await b.rename("notes", "moved");
     await expect(b.stat("notes/a.md")).rejects.toMatchObject({ code: "ENOENT" });
     expect(await b.readFile("moved/a.md", "utf8")).toBe("alpha");
+  });
+});
+
+describe("round trips on the write path", () => {
+  it("answers a write after the PUT, recording the new ETag in the background", async () => {
+    const b = open();
+    await b.listTree();
+    dav.reset();
+    await b.writeFile("b.md", "bravo v2", "utf8");
+    expect(dav.calls).toEqual(["PUT b.md"]);
+    await b.settleRecords();
+    expect(dav.count("PROPFIND b.md")).toBe(1);
+    dav.reset();
+    expect(await b.readFile("b.md", "utf8")).toBe("bravo v2");
+    expect(dav.calls).toEqual([]);
+  });
+
+  it("creates parents without MKCOL for directories the listing already has", async () => {
+    const vfs = require("./vault-fs.js");
+    const b = open();
+    await b.listTree();
+    dav.reset();
+    await expect(b.mkdir(".obsidian")).rejects.toMatchObject({ code: "EEXIST" });
+    await b.mkdir(".obsidian/plugins");
+    await expect(b.mkdir(".obsidian/plugins")).rejects.toMatchObject({ code: "EEXIST" });
+    expect(dav.calls).toEqual(["MKCOL .obsidian/plugins"]);
+    expect(typeof vfs.promises.mkdir).toBe("function");
+  });
+
+  it("does not forget a file's metadata after utimes", async () => {
+    const b = open();
+    await b.listTree();
+    await b.utimes("b.md", 1, 1);
+    dav.reset();
+    expect((await b.stat("b.md")).size).toBe(5);
+    expect(dav.calls).toEqual([]);
   });
 });
 
