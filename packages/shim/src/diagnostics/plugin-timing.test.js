@@ -24,7 +24,7 @@ afterEach(() => {
 function fakeApp() {
   let layoutCb = null;
   const app = {
-    vault: { adapter: { read: async (p) => "x".repeat(2048) } },
+    vault: { adapter: { read: (p, delay = 0) => new Promise((r) => setTimeout(() => r("x".repeat(2048)), delay)) } },
     workspace: { onLayoutReady: (cb) => { layoutCb = cb; } },
     plugins: {
       plugins: {},
@@ -34,7 +34,9 @@ function fakeApp() {
         const mod = { exports: {} };
         factory(() => null, mod, mod.exports);
         if (id === "bad") throw new Error("boom");
-        await new Promise((r) => setTimeout(r, 5));
+        if (id === "slowio") await app.vault.adapter.read("notes/big.md", 150);
+        if (id === "busy") { const end = performance.now() + 200; while (performance.now() < end) {} }
+        await new Promise((r) => setTimeout(r, 30));
         this.plugins[id] = { id: mod.exports, len: code.length };
         return this.plugins[id];
       },
@@ -52,10 +54,16 @@ describe("plugin timing diagnostics", () => {
     const a = await app.plugins.loadPlugin("alpha");
     expect(a.id).toBe("alpha");
     await expect(app.plugins.loadPlugin("bad")).rejects.toThrow("boom");
+    await app.plugins.loadPlugin("slowio");
+    await app.plugins.loadPlugin("busy");
     ready();
     await new Promise((r) => setTimeout(r, 600));
     const saved = JSON.parse(localStorage.getItem("vt-plugin-timing"));
-    expect(saved.summary.plugins).toBe(2);
+    expect(saved.summary.plugins).toBe(4);
+    expect(saved.slowIo[0]).toMatchObject({ op: "read", path: "notes/big.md", plugin: "slowio" });
+    expect(saved.summary.slowest.find((r) => r.id === "slowio").io).toBeGreaterThanOrEqual(140);
+    expect(saved.summary.slowest.find((r) => r.id === "busy").blocked).toBeGreaterThanOrEqual(120);
+    expect(saved.summary.slowest.find((r) => r.id === "alpha").blocked).toBeLessThan(60);
     const alpha = saved.summary.slowest.find((r) => r.id === "alpha");
     expect(alpha.kb).toBe(2);
     expect(alpha.total).toBeGreaterThanOrEqual(alpha.read);

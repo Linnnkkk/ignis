@@ -10,6 +10,11 @@
 //   exec  running the module body (includes compiling the bundle)
 //   load  everything after the module body: constructor, onload, CSS
 //
+// Also per plugin window: main-thread blocking (heartbeat lateness), time in
+// vault adapter calls, slow individual adapter calls, and synchronous XHR reads.
+// A plugin's wall time includes other work that runs while its onload awaits,
+// so these columns tell waiting apart from CPU.
+//
 // Nothing is changed in how plugins load; only timestamps are taken.
 
 const STORAGE_KEY = "vt-plugin-timing";
@@ -35,6 +40,10 @@ export function summarize(records, phase) {
         eval: Math.round(evalMs),
         exec: Math.round(exec),
         load: Math.round(Math.max(0, total - read - evalMs - exec)),
+        blocked: Math.round(r.blockedMs || 0),
+        io: Math.round(r.ioMs || 0),
+        sync: r.syncCount || 0,
+        syncMs: Math.round(r.syncMs || 0),
         kb: r.kb || 0,
         failed: Boolean(r.failed),
       };
@@ -44,16 +53,17 @@ export function summarize(records, phase) {
   return {
     plugins: list.length,
     phaseMs: phase ? Math.round(phase.end - phase.start) : null,
-    totals: { read: sum("read"), eval: sum("eval"), exec: sum("exec"), load: sum("load") },
+    totals: { read: sum("read"), eval: sum("eval"), exec: sum("exec"), load: sum("load"),
+      blocked: sum("blocked"), io: sum("io"), sync: sum("sync"), syncMs: sum("syncMs") },
     slowest: list,
   };
 }
 
-function showSummary(summary, boot) {
+function showSummary(summary, boot, slowIo) {
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify({ at: Date.now(), summary, boot }));
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({ at: Date.now(), summary, boot, slowIo }));
   } catch {}
-  console.info("[vt-diag] plugin timing", JSON.stringify({ summary, boot }));
+  console.info("[vt-diag] plugin timing", JSON.stringify({ summary, boot, slowIo }));
 
   const box = document.createElement("div");
   box.setAttribute("style", [
@@ -65,11 +75,13 @@ function showSummary(summary, boot) {
   const t = summary.totals;
   const lines = [
     `插件加载诊断（点此关闭）  共 ${summary.plugins} 个  阶段 ${summary.phaseMs} ms`,
-    `合计 读${t.read} eval${t.eval} 执行${t.exec} onload${t.load} ms`,
+    `合计 编译${t.eval + t.exec} onload${t.load} 卡顿${t.blocked} IO${t.io} 同步读${t.sync}次/${t.syncMs}ms`,
     boot ? `启动 bootstrap${Math.round(boot.bootstrapMs || 0)} 预取${Math.round(boot.priorityReadyMs || 0)} 脚本${Math.round(boot.scriptStartMs || 0)} ms` : "",
-    "插件            总  读 eval 执行 onload  KB",
-    ...summary.slowest.slice(0, 12).map((r) =>
-      `${r.id.slice(0, 14).padEnd(14)} ${String(r.total).padStart(5)} ${String(r.read).padStart(3)} ${String(r.eval).padStart(4)} ${String(r.exec).padStart(4)} ${String(r.load).padStart(6)} ${String(r.kb).padStart(5)}${r.failed ? " 失败" : ""}`),
+    "插件            总  编译 onload 卡顿   IO 同步读",
+    ...summary.slowest.slice(0, 10).map((r) =>
+      `${r.id.slice(0, 14).padEnd(14)} ${String(r.total).padStart(5)} ${String(r.eval + r.exec).padStart(5)} ${String(r.load).padStart(6)} ${String(r.blocked).padStart(4)} ${String(r.io).padStart(4)} ${r.sync}/${r.syncMs}${r.failed ? " 失败" : ""}`),
+    slowIo.length ? "慢IO（>100ms）：" : "慢IO：无",
+    ...slowIo.slice(0, 8).map((e) => `${String(e.ms).padStart(5)}ms ${e.op} ${e.plugin || "-"} ${e.path.slice(-40)}`),
   ].filter(Boolean);
   box.textContent = lines.join("\n");
   box.addEventListener("click", () => box.remove());
@@ -85,20 +97,57 @@ function instrument(app) {
   const phase = { start: undefined, end: undefined };
   let current = null;
 
+  const slowIo = [];
   const adapter = app.vault && app.vault.adapter;
-  if (adapter && typeof adapter.read === "function") {
-    const read = adapter.read;
-    adapter.read = function timedRead(path, ...rest) {
-      const rec = current;
-      if (!rec || !/\/main\.js$/.test(String(path)) || rec.readMs !== undefined) return read.call(this, path, ...rest);
-      const t0 = now();
-      return read.call(this, path, ...rest).then((text) => {
-        rec.readMs = now() - t0;
-        rec.kb = Math.round((text ? text.length : 0) / 1024);
-        return text;
-      });
-    };
+  if (adapter) {
+    for (const op of ["read", "readBinary", "write", "writeBinary", "exists", "stat", "list", "mkdir", "remove", "process"]) {
+      const original = adapter[op];
+      if (typeof original !== "function") continue;
+      adapter[op] = function timedAdapter(path, ...rest) {
+        const rec = current;
+        const reporting = phase.start !== undefined && !phase.reported;
+        const t0 = now();
+        let result;
+        try {
+          result = original.call(this, path, ...rest);
+        } catch (e) {
+          throw e;
+        }
+        if (!reporting) return result;
+        const finish = (value) => {
+          const ms = now() - t0;
+          if (rec) {
+            rec.ioMs = (rec.ioMs || 0) + ms;
+            if (op === "read" && /\/main\.js$/.test(String(path)) && rec.readMs === undefined) {
+              rec.readMs = ms;
+              rec.kb = Math.round((typeof value === "string" ? value.length : 0) / 1024);
+            }
+          }
+          if (ms > 100) slowIo.push({ op, path: String(path), ms: Math.round(ms), plugin: rec ? rec.id : null });
+          return value;
+        };
+        return result && typeof result.then === "function"
+          ? result.then(finish, (e) => { finish(); throw e; })
+          : finish(result);
+      };
+    }
   }
+
+  // Heartbeat: lateness beyond the period is time the main thread was busy.
+  const PERIOD = 20;
+  let beat = null;
+  let last = 0;
+  const startBeat = () => {
+    if (beat) return;
+    last = now();
+    beat = setInterval(() => {
+      const t = now();
+      const late = t - last - PERIOD;
+      last = t;
+      if (late > 30 && current) current.blockedMs = (current.blockedMs || 0) + late;
+    }, PERIOD);
+  };
+  const syncStats = () => window.__ignisSyncReadStats || { count: 0, totalMs: 0 };
 
   const originalEval = window.eval;
   window.eval = function timedEval(source) {
@@ -125,10 +174,15 @@ function instrument(app) {
     if (this.plugins && this.plugins[id]) return loadPlugin.call(this, id, ...rest);
     const rec = records[id] = { id, start: now() };
     if (phase.start === undefined) phase.start = rec.start;
+    startBeat();
+    const sync0 = { ...syncStats() };
     current = rec;
     const done = (failed) => {
       rec.end = now();
       rec.failed = failed;
+      const sync1 = syncStats();
+      rec.syncCount = (sync1.count || 0) - (sync0.count || 0);
+      rec.syncMs = (sync1.totalMs || 0) - (sync0.totalMs || 0);
       phase.end = rec.end;
       if (current === rec) current = null;
     };
@@ -140,7 +194,10 @@ function instrument(app) {
 
   const report = () => {
     window.eval = originalEval;
-    showSummary(summarize(records, phase), window.__ignisBootStats);
+    phase.reported = true;
+    clearInterval(beat);
+    slowIo.sort((a, b) => b.ms - a.ms);
+    showSummary(summarize(records, phase), window.__ignisBootStats, slowIo);
   };
   const workspace = app.workspace;
   if (workspace && typeof workspace.onLayoutReady === "function") {
