@@ -59,11 +59,13 @@ export function summarize(records, phase) {
   };
 }
 
-function showSummary(summary, boot, slowIo) {
+function showSummary(summary, boot, slowIo, inner = { slowQueue: [], slowFs: [], slowTrigger: [] }) {
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify({ at: Date.now(), summary, boot, slowIo }));
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({ at: Date.now(), summary, boot, slowIo, ...inner }));
   } catch {}
-  console.info("[vt-diag] plugin timing", JSON.stringify({ summary, boot, slowIo }));
+  console.info("[vt-diag] plugin timing", JSON.stringify({ summary, boot, slowIo, ...inner }));
+  const count = (list) => list.length;
+  const total = (list) => list.reduce((a, e) => a + e.ms, 0);
 
   const box = document.createElement("div");
   box.setAttribute("style", [
@@ -78,10 +80,15 @@ function showSummary(summary, boot, slowIo) {
     `合计 编译${t.eval + t.exec} onload${t.load} 卡顿${t.blocked} IO${t.io} 同步读${t.sync}次/${t.syncMs}ms`,
     boot ? `启动 bootstrap${Math.round(boot.bootstrapMs || 0)} 预取${Math.round(boot.priorityReadyMs || 0)} 脚本${Math.round(boot.scriptStartMs || 0)} ms` : "",
     "插件            总  编译 onload 卡顿   IO 同步读",
-    ...summary.slowest.slice(0, 10).map((r) =>
+    ...summary.slowest.slice(0, 5).map((r) =>
       `${r.id.slice(0, 14).padEnd(14)} ${String(r.total).padStart(5)} ${String(r.eval + r.exec).padStart(5)} ${String(r.load).padStart(6)} ${String(r.blocked).padStart(4)} ${String(r.io).padStart(4)} ${r.sync}/${r.syncMs}${r.failed ? " 失败" : ""}`),
-    slowIo.length ? "慢IO（>100ms）：" : "慢IO：无",
-    ...slowIo.slice(0, 8).map((e) => `${String(e.ms).padStart(5)}ms ${e.op} ${e.plugin || "-"} ${e.path.slice(-40)}`),
+    `队列任务>50ms ${count(inner.slowQueue)}个/${total(inner.slowQueue)}ms  fs>30ms ${count(inner.slowFs)}个/${total(inner.slowFs)}ms  事件>20ms ${count(inner.slowTrigger)}个/${total(inner.slowTrigger)}ms`,
+    "队列（实际执行）：",
+    ...inner.slowQueue.slice(0, 5).map((e) => `${String(e.ms).padStart(5)} ${e.op.slice(-34)}`),
+    "fs：",
+    ...inner.slowFs.slice(0, 4).map((e) => `${String(e.ms).padStart(5)} ${e.op} ${e.path.slice(-30)}`),
+    "事件：",
+    ...inner.slowTrigger.slice(0, 3).map((e) => `${String(e.ms).padStart(5)} ${e.op} ${e.path.slice(-30)}`),
   ].filter(Boolean);
   box.textContent = lines.join("\n");
   box.addEventListener("click", () => box.remove());
@@ -98,7 +105,72 @@ function instrument(app) {
   let current = null;
 
   const slowIo = [];
-  const adapter = app.vault && app.vault.adapter;
+  // Obsidian's FileSystemAdapter runs every operation through one serial
+  // queue. Record each queued task's own run time (excluding the wait), the
+  // underlying fs calls, and synchronous event handlers fired by the adapter.
+  const slowQueue = [];
+  const slowFs = [];
+  const slowTrigger = [];
+  let label = null;
+  const active = () => phase.start !== undefined && !phase.reported;
+  const adapterRef = app.vault && app.vault.adapter;
+  if (adapterRef && typeof adapterRef.queue === "function") {
+    const queue = adapterRef.queue;
+    adapterRef.queue = function timedQueue(task, ...rest) {
+      const tag = label;
+      if (!active() || typeof task !== "function") return queue.call(this, task, ...rest);
+      return queue.call(this, function timedTask(...args) {
+        const t0 = now();
+        const settle = (v) => {
+          const ms = now() - t0;
+          if (ms > 50) slowQueue.push({ op: tag || "?", ms: Math.round(ms), plugin: current ? current.id : null });
+          return v;
+        };
+        let out;
+        try {
+          out = task.apply(this, args);
+        } catch (e) {
+          settle();
+          throw e;
+        }
+        return out && typeof out.then === "function" ? out.then(settle, (e) => { settle(); throw e; }) : settle(out);
+      }, ...rest);
+    };
+  }
+  const fsLayer = adapterRef && (adapterRef.fsPromises || null);
+  if (fsLayer) {
+    const wrapped = Object.create(fsLayer);
+    for (const name of ["readFile", "writeFile", "stat", "lstat", "readdir", "access", "utimes", "mkdir", "rename", "unlink", "rm", "rmdir", "copyFile", "appendFile"]) {
+      if (typeof fsLayer[name] !== "function") continue;
+      wrapped[name] = function timedFs(path, ...rest) {
+        if (!active()) return fsLayer[name](path, ...rest);
+        const t0 = now();
+        const settle = () => {
+          const ms = now() - t0;
+          if (ms > 30) slowFs.push({ op: name, path: String(path).slice(-48), ms: Math.round(ms) });
+        };
+        const out = fsLayer[name](path, ...rest);
+        if (out && typeof out.then === "function") out.then(settle, settle);
+        else settle();
+        return out;
+      };
+    }
+    try { adapterRef.fsPromises = wrapped; } catch {}
+  }
+  if (adapterRef && typeof adapterRef.trigger === "function") {
+    const trigger = adapterRef.trigger;
+    adapterRef.trigger = function timedTrigger(name, ...args) {
+      if (!active()) return trigger.call(this, name, ...args);
+      const t0 = now();
+      try {
+        return trigger.call(this, name, ...args);
+      } finally {
+        const ms = now() - t0;
+        if (ms > 20) slowTrigger.push({ op: name, path: String(args[0] || "").slice(-40), ms: Math.round(ms) });
+      }
+    };
+  }
+  const adapter = adapterRef;
   if (adapter) {
     for (const op of ["read", "readBinary", "write", "writeBinary", "exists", "stat", "list", "mkdir", "remove", "process"]) {
       const original = adapter[op];
@@ -108,10 +180,11 @@ function instrument(app) {
         const reporting = phase.start !== undefined && !phase.reported;
         const t0 = now();
         let result;
+        label = op + " " + String(path).slice(-40);
         try {
           result = original.call(this, path, ...rest);
-        } catch (e) {
-          throw e;
+        } finally {
+          label = null;
         }
         if (!reporting) return result;
         const finish = (value) => {
@@ -196,8 +269,8 @@ function instrument(app) {
     window.eval = originalEval;
     phase.reported = true;
     clearInterval(beat);
-    slowIo.sort((a, b) => b.ms - a.ms);
-    showSummary(summarize(records, phase), window.__ignisBootStats, slowIo);
+    for (const list of [slowIo, slowQueue, slowFs, slowTrigger]) list.sort((a, b) => b.ms - a.ms);
+    showSummary(summarize(records, phase), window.__ignisBootStats, slowIo, { slowQueue, slowFs, slowTrigger });
   };
   const workspace = app.workspace;
   if (workspace && typeof workspace.onLayoutReady === "function") {

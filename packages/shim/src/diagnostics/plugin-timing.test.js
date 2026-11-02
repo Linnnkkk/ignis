@@ -24,7 +24,14 @@ afterEach(() => {
 function fakeApp() {
   let layoutCb = null;
   const app = {
-    vault: { adapter: { read: (p, delay = 0) => new Promise((r) => setTimeout(() => r("x".repeat(2048)), delay)) } },
+    vault: { adapter: {
+      _tail: Promise.resolve(),
+      queue(task) { const run = this._tail.then(() => task()); this._tail = run.catch(() => {}); return run; },
+      fsPromises: { readFile: (p, delay = 0) => new Promise((r) => setTimeout(() => r("x".repeat(2048)), delay)) },
+      listeners: [],
+      trigger(name, path) { for (const fn of this.listeners) fn(name, path); },
+      read(p, delay = 0) { return this.queue(() => this.fsPromises.readFile(p, delay).then((t) => { this.trigger("raw", p); return t; })); },
+    } },
     workspace: { onLayoutReady: (cb) => { layoutCb = cb; } },
     plugins: {
       plugins: {},
@@ -49,6 +56,9 @@ describe("plugin timing diagnostics", () => {
   it("times each plugin without changing results and reports on layout ready", async () => {
     installPluginTimingDiagnostics();
     const { app, ready } = fakeApp();
+    app.vault.adapter.listeners.push((name, path) => {
+      if (path === "notes/big.md") { const end = performance.now() + 40; while (performance.now() < end) {} }
+    });
     window.app = app;
     expect(window.app).toBe(app);
     const a = await app.plugins.loadPlugin("alpha");
@@ -60,6 +70,10 @@ describe("plugin timing diagnostics", () => {
     await new Promise((r) => setTimeout(r, 600));
     const saved = JSON.parse(localStorage.getItem("vt-plugin-timing"));
     expect(saved.summary.plugins).toBe(4);
+    expect(saved.slowQueue[0]).toMatchObject({ op: "read notes/big.md", plugin: "slowio" });
+    expect(saved.slowQueue[0].ms).toBeGreaterThanOrEqual(140);
+    expect(saved.slowFs[0]).toMatchObject({ op: "readFile", path: "notes/big.md" });
+    expect(saved.slowTrigger[0]).toMatchObject({ op: "raw", path: "notes/big.md" });
     expect(saved.slowIo[0]).toMatchObject({ op: "read", path: "notes/big.md", plugin: "slowio" });
     expect(saved.summary.slowest.find((r) => r.id === "slowio").io).toBeGreaterThanOrEqual(140);
     expect(saved.summary.slowest.find((r) => r.id === "busy").blocked).toBeGreaterThanOrEqual(120);
