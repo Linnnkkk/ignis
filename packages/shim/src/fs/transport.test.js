@@ -26,32 +26,6 @@ function lastInit() {
   return fetchMock.mock.calls.at(-1)[1];
 }
 
-describe("synchronous read diagnostics", () => {
-  it("counts successful and failed blocking reads without retaining paths", () => {
-    let now = 0;
-    const clock = vi.spyOn(performance, "now").mockImplementation(() => now);
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-    const previous = globalThis.XMLHttpRequest;
-    let fail = false;
-    globalThis.XMLHttpRequest = class {
-      status = 200;
-      responseText = "body";
-      open() {}
-      send() { now += 150; if (fail) throw new Error("network"); }
-    };
-    try {
-      expect(transport.readFileSync("/.obsidian/plugins/private/main.js", "utf8")).toBe("body");
-      fail = true;
-      expect(() => transport.readFileSync("private-note.md", "utf8")).toThrow("network");
-      expect(window.__ignisSyncReadStats).toEqual({ count: 2, totalMs: 300, maxMs: 150, pluginCount: 1, pluginMs: 150 });
-      expect(JSON.stringify(warn.mock.calls)).not.toContain("private");
-    } finally {
-      globalThis.XMLHttpRequest = previous;
-      clock.mockRestore(); warn.mockRestore();
-    }
-  });
-});
-
 describe("large binary uploads", () => {
   it("sends bounded chunks and waits for atomic finish", async () => {
     fetchMock.mockImplementation(async () => ({ ok: true, json: async () => ({ id: "upload-test", ok: true }) }));

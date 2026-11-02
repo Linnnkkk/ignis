@@ -93,31 +93,11 @@ function requestSync(method, endpoint, params = {}) {
   const xhr = new XMLHttpRequest();
   xhr.open(method, url.toString(), false); // synchronous
 
-  const timedRead = endpoint === "/readFile";
-  const startedAt = timedRead ? performance.now() : 0;
-  try {
-    if (method !== "GET" && method !== "DELETE") {
-      xhr.setRequestHeader("Content-Type", "application/json");
-      xhr.send(JSON.stringify({ vault: vaultId(), ...params }));
-    } else {
-      xhr.send();
-    }
-  } finally {
-    if (timedRead) {
-      const elapsedMs = performance.now() - startedAt;
-      const stats = window.__ignisSyncReadStats || (window.__ignisSyncReadStats = {
-        count: 0, totalMs: 0, maxMs: 0, pluginCount: 0, pluginMs: 0,
-      });
-      stats.count++;
-      stats.totalMs += elapsedMs;
-      stats.maxMs = Math.max(stats.maxMs, elapsedMs);
-      const plugin = /^\.obsidian\/plugins\//.test(normPath(params.path));
-      if (plugin) { stats.pluginCount++; stats.pluginMs += elapsedMs; }
-      // Only aggregate numbers survive the call: no vault paths or file bodies.
-      if (elapsedMs >= 100) console.warn("[ignis] Slow synchronous file read", {
-        elapsedMs: Math.round(elapsedMs), plugin, status: xhr.status,
-      });
-    }
+  if (method !== "GET" && method !== "DELETE") {
+    xhr.setRequestHeader("Content-Type", "application/json");
+    xhr.send(JSON.stringify({ vault: vaultId(), ...params }));
+  } else {
+    xhr.send();
   }
 
   if (xhr.status >= 400) {

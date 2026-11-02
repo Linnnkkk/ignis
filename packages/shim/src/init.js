@@ -306,9 +306,7 @@ export function initialize() {
   });
   resolveVaultId();
 
-  const bootStats = window.__ignisBootStats = { startedAt: performance.now() };
   const bootstrap = fetchBootstrap();
-  bootStats.bootstrapMs = performance.now() - bootStats.startedAt;
 
   if (bootstrap) {
     applyVaultInfo(bootstrap.vault);
@@ -322,7 +320,6 @@ export function initialize() {
     // Warm the caches before Obsidian boots.
     // The priority slice (configs and plugin entry files) resolves window.__ignisBootReady, which the index.html injector waits on before appending Obsidian's scripts, so Obsidian's early reads hit the cache.
     // The bulk slice streams afterward without blocking boot.
-    bootStats.prefetchStartedAt = performance.now();
     const { priority } = prefetchVaultContent(
       window.__currentVaultId,
       bootstrap.tree,
@@ -338,8 +335,6 @@ export function initialize() {
       .catch(() => {})
       .then(() => {
         resolveWorkspaceAndAppearance();
-        bootStats.priorityReadyMs = performance.now() - bootStats.prefetchStartedAt;
-        console.info("[ignis] Boot timing", { ...bootStats, syncReads: window.__ignisSyncReadStats });
       });
   } else {
     initVaultConfigFallback();
