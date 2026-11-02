@@ -257,6 +257,35 @@ function updateBootProgress(received, total) {
   label.textContent = `Loading plugins... ${mb(received)}/${mb(total)} MB`;
 }
 
+// Tell the server when this page is in the foreground. A mounted WebDAV vault
+// pauses its polling while every client is hidden and re-checks immediately
+// when one returns. Local vaults ignore the report.
+function installVisibilityReporter(vaultId) {
+  if (!vaultId || typeof document === "undefined") {
+    return;
+  }
+
+  const client = Math.random().toString(36).slice(2) + Date.now().toString(36);
+  let last = null;
+  const report = (visible) => {
+    if (visible === last) return;
+    last = visible;
+    try {
+      fetch("/api/vault/webdav/visibility", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ vault: vaultId, client, visible }),
+        keepalive: true,
+      }).catch(() => {});
+    } catch {}
+  };
+
+  document.addEventListener("visibilitychange", () => report(document.visibilityState === "visible"));
+  window.addEventListener("pagehide", () => report(false));
+  window.addEventListener("pageshow", () => report(document.visibilityState === "visible"));
+  report(document.visibilityState !== "hidden");
+}
+
 // Resolve the active workspace and snapshot the appearance config.
 function resolveWorkspaceAndAppearance() {
   resolveWorkspaceName();
@@ -277,7 +306,9 @@ export function initialize() {
   });
   resolveVaultId();
 
+  const bootStats = window.__ignisBootStats = { startedAt: performance.now() };
   const bootstrap = fetchBootstrap();
+  bootStats.bootstrapMs = performance.now() - bootStats.startedAt;
 
   if (bootstrap) {
     applyVaultInfo(bootstrap.vault);
@@ -291,19 +322,25 @@ export function initialize() {
     // Warm the caches before Obsidian boots.
     // The priority slice (configs and plugin entry files) resolves window.__ignisBootReady, which the index.html injector waits on before appending Obsidian's scripts, so Obsidian's early reads hit the cache.
     // The bulk slice streams afterward without blocking boot.
+    bootStats.prefetchStartedAt = performance.now();
     const { priority } = prefetchVaultContent(
       window.__currentVaultId,
       bootstrap.tree,
       fsShim._contentCache,
-      { onProgress: updateBootProgress },
+      { onProgress: updateBootProgress, enabledPluginsOnly: true },
     );
 
     window.__ignisBooting = true;
+    installVisibilityReporter(window.__currentVaultId);
 
     // Chain workspace/appearance resolution onto readiness so its config reads hit the warm priority slice instead of the network.
     window.__ignisBootReady = priority
       .catch(() => {})
-      .then(resolveWorkspaceAndAppearance);
+      .then(() => {
+        resolveWorkspaceAndAppearance();
+        bootStats.priorityReadyMs = performance.now() - bootStats.prefetchStartedAt;
+        console.info("[ignis] Boot timing", { ...bootStats, syncReads: window.__ignisSyncReadStats });
+      });
   } else {
     initVaultConfigFallback();
     initVaultListFallback();

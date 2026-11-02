@@ -19,7 +19,7 @@ const MAX_XML_BYTES = 32 * 1024 * 1024;
 const PROPFIND_BODY =
   '<?xml version="1.0" encoding="utf-8"?>' +
   '<d:propfind xmlns:d="DAV:"><d:prop>' +
-  "<d:resourcetype/><d:getcontentlength/><d:getlastmodified/><d:creationdate/>" +
+  "<d:resourcetype/><d:getcontentlength/><d:getlastmodified/><d:creationdate/><d:getetag/>" +
   "</d:prop></d:propfind>";
 
 class WebdavError extends Error {
@@ -287,6 +287,7 @@ function parseMultistatus(xml) {
     let size = 0;
     let mtime = 0;
     let ctime = 0;
+    let etag = "";
 
     for (const prop of properties) {
       if (/<collection\s*\/?>/i.test(prop) || /<collection[\s>]/i.test(prop)) {
@@ -302,9 +303,10 @@ function parseMultistatus(xml) {
       mtime = parseDate(firstMatch(prop, "getlastmodified")) || mtime;
       ctime =
         parseDate(firstMatch(prop, "creationdate")) || ctime;
+      etag = firstMatch(prop, "getetag") || etag;
     }
 
-    results.push({ href, isDir, size, mtime, ctime });
+    results.push({ href, isDir, size, mtime, ctime, etag });
   }
 
   return results;
@@ -523,6 +525,9 @@ async function scanTree(vaultUrl, options, session) {
 
   const tree = {};
   const dirMtimes = {};
+  // File entity tags, kept out of the public tree shape. Used only by the
+  // local mirror to validate cached bodies.
+  const etags = {};
   // Servers sometimes list the same collection twice (duplicate hrefs, or a
   // directory reachable through two parent entries). Visiting it once keeps the
   // request count and the file counters honest.
@@ -551,6 +556,8 @@ async function scanTree(vaultUrl, options, session) {
       }
 
       tree[rel] = fileNode(rel, entry);
+      if (entry.etag) etags[rel] = entry.etag;
+      else delete etags[rel];
     }
   };
 
@@ -682,6 +689,7 @@ async function scanTree(vaultUrl, options, session) {
   return {
     tree,
     dirMtimes,
+    etags,
     stats: Object.assign({}, stats, {
       elapsedMs: Date.now() - startedAt,
       mode: usedInfinity ? "infinity" : "depth1",

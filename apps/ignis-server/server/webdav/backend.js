@@ -30,11 +30,15 @@ const {
   normalizeBasePath,
   PROPFIND_BODY,
 } = require("./client");
+const { WebdavMirror, strongEtag } = require("./mirror");
+
+// A write queued before the first live crawl waits at most this long for it.
+const RECONCILE_WAIT_MS = 30000;
 
 const PROPSTAT_BODY =
   '<?xml version="1.0" encoding="utf-8"?>' +
   '<d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/>' +
-  "<d:getcontentlength/><d:getlastmodified/><d:creationdate/></d:prop></d:propfind>";
+  "<d:getcontentlength/><d:getlastmodified/><d:creationdate/><d:getetag/></d:prop></d:propfind>";
 
 const STATUS_TO_CODE = {
   401: "EACCES",
@@ -57,6 +61,36 @@ function mapError(status, what) {
   return err;
 }
 
+function statsOf(isDir, size, mtime, ctime) {
+  const mtimeMs = mtime || ctime || 0;
+  const birthMs = ctime || mtimeMs;
+
+  return {
+    size: isDir ? 0 : size,
+    mtimeMs,
+    ctimeMs: birthMs,
+    birthtimeMs: birthMs,
+    atimeMs: mtimeMs,
+    isFile: () => !isDir,
+    isDirectory: () => isDir,
+    isSymbolicLink: () => false,
+    isBlockDevice: () => false,
+    isCharacterDevice: () => false,
+    isFIFO: () => false,
+    isSocket: () => false,
+    isFileSync() {
+      return this.isFile();
+    },
+    isDirectorySync() {
+      return this.isDirectory();
+    },
+    mtime: new Date(mtimeMs),
+    ctime: new Date(birthMs),
+    birthtime: new Date(birthMs),
+    atime: new Date(mtimeMs),
+  };
+}
+
 class WebdavBackend {
   constructor(vaultUrl, options = {}) {
     const url = new URL(vaultUrl);
@@ -74,6 +108,111 @@ class WebdavBackend {
     this.timeout = options.timeout || 20000;
     this._auth = authHeader(this.username, this.password);
     this._readFiles = new Map();
+    this._adopted = new WeakSet();
+    this.mirror = null;
+    if (options.cacheDir) {
+      try {
+        this.mirror = new WebdavMirror(options.cacheDir);
+      } catch (e) {
+        console.warn("[webdav] local mirror disabled:", e.message);
+      }
+    }
+    // Metadata loaded from disk may predate edits made on another device. Until
+    // one live crawl has replaced it, writes wait so they can be checked
+    // against what the other device saved.
+    this._bootValidators = null;
+    this.reconciled = !(this.mirror && this.mirror.hasSnapshot());
+    if (!this.reconciled) {
+      this._bootValidators = new Map();
+      for (const rel of this.mirror.meta.keys()) {
+        this._bootValidators.set(rel, this.mirror.validator(rel));
+      }
+    }
+    this._reconcileWaiters = [];
+  }
+
+  // Resolves once a live crawl has replaced snapshot metadata (or after a cap,
+  // so an unreachable server cannot hang writes forever; they then fail on
+  // their own network request).
+  whenReconciled() {
+    if (this.reconciled) return Promise.resolve(true);
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        const i = this._reconcileWaiters.indexOf(done);
+        if (i >= 0) this._reconcileWaiters.splice(i, 1);
+        resolve(false);
+      }, RECONCILE_WAIT_MS);
+      if (typeof timer.unref === "function") timer.unref();
+      const done = () => { clearTimeout(timer); resolve(true); };
+      this._reconcileWaiters.push(done);
+    });
+  }
+
+  // True while bootstrap may still serve the persisted listing.
+  canServeSnapshot() {
+    return Boolean(this.mirror && this.mirror.hasSnapshot() && !this.reconciled);
+  }
+
+  snapshotListing() {
+    return this.mirror.snapshotListing();
+  }
+
+  _adoptListing(listed) {
+    if (!this.mirror || !listed || this._adopted.has(listed) || listed.stats?.truncated) return;
+    this._adopted.add(listed);
+    this.mirror.replaceFromListing(listed);
+    if (!this.reconciled) {
+      this.reconciled = true;
+      for (const done of this._reconcileWaiters.splice(0)) done();
+    }
+  }
+
+  // Mutations requested before reconciliation wait for it. A file that another
+  // device changed since the snapshot is reported so the caller keeps both.
+  async _gate(rel) {
+    if (this.reconciled) return { conflict: false };
+    await this.whenReconciled();
+    if (!this._bootValidators || rel === undefined || !this.mirror) return { conflict: false };
+    const before = this._bootValidators.get(rel);
+    const now = this.mirror.validator(rel);
+    return { conflict: Boolean(before && now && before !== now) };
+  }
+
+  _conflictPath(rel) {
+    const slash = rel.lastIndexOf("/");
+    const dir = slash >= 0 ? rel.slice(0, slash + 1) : "";
+    const name = rel.slice(slash + 1);
+    const dot = name.lastIndexOf(".");
+    const base = dot > 0 ? name.slice(0, dot) : name;
+    const ext = dot > 0 ? name.slice(dot) : "";
+    const d = new Date();
+    const pad = (n) => String(n).padStart(2, "0");
+    const stamp = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
+    return `${dir}${base} (冲突副本 ${stamp})${ext}`;
+  }
+
+  // Records what the server now holds after a successful PUT, so the next
+  // stat/read is served locally. Falls back to invalidation.
+  async _recordWrite(rel, body, res) {
+    if (!this.mirror) return;
+    let etag = strongEtag(res && res.headers && res.headers.etag);
+    let mtime = 0;
+    try {
+      const entries = await this.propfind(rel, 0);
+      const target = entries.find((e) => toRelPath(e.href, this.basePath) === rel);
+      if (target && !target.isDir && target.size === body.length) {
+        etag = strongEtag(target.etag) || etag;
+        mtime = target.mtime || 0;
+      }
+    } catch {
+      // Unknown server state: never keep a stale entry.
+    }
+    if (!mtime && !etag) {
+      this.mirror.deleteSubtree(rel);
+      return;
+    }
+    this.mirror.setFile(rel, { size: body.length, mtime, ctime: mtime, etag });
+    await this.mirror.writeBody(rel, body);
   }
 
   // Vault-relative path -> absolute URL. Each segment is percent-encoded so
@@ -131,6 +270,13 @@ class WebdavBackend {
 
   async stat(rel) {
     const self = rel.replace(/^\/+|\/+$/g, "");
+    const cached = this.mirror && this.mirror.get(self);
+    if (cached) {
+      return statsOf(cached.type === "directory", cached.size, cached.mtime, cached.ctime);
+    }
+    if (self === "" && this.mirror && this.mirror.hasSnapshot()) {
+      return statsOf(true, 0, this.mirror.rootMtime, 0);
+    }
     const entries = await this.propfind(self, 0);
     const target = entries.find((e) => {
       const found = toRelPath(e.href, this.basePath);
@@ -142,35 +288,7 @@ class WebdavBackend {
       throw mapError(404, "stat");
     }
 
-    const mtimeMs = target.mtime || target.ctime || 0;
-    const birthMs = target.ctime || mtimeMs;
-
-    const stats = {
-      size: target.isDir ? 0 : target.size,
-      mtimeMs,
-      ctimeMs: birthMs,
-      birthtimeMs: birthMs,
-      atimeMs: mtimeMs,
-      isFile: () => !target.isDir,
-      isDirectory: () => target.isDir,
-      isSymbolicLink: () => false,
-      isBlockDevice: () => false,
-      isCharacterDevice: () => false,
-      isFIFO: () => false,
-      isSocket: () => false,
-      isFileSync() {
-        return this.isFile();
-      },
-      isDirectorySync() {
-        return this.isDirectory();
-      },
-      mtime: new Date(mtimeMs),
-      ctime: new Date(birthMs),
-      birthtime: new Date(birthMs),
-      atime: new Date(mtimeMs),
-    };
-
-    return stats;
+    return statsOf(target.isDir, target.size, target.mtime, target.ctime);
   }
 
   // Mirrors fs.readdir(..., { withFileTypes: true }) closely enough for the
@@ -223,6 +341,11 @@ class WebdavBackend {
 
   async readFile(rel, encoding) {
     const target = this.urlFor(rel);
+    const key = String(rel || "").replace(/^\/+|\/+$/g, "");
+    if (this.mirror) {
+      const local = await this.mirror.readBody(key);
+      if (local) return encoding === "utf8" || encoding === "utf-8" ? local.toString("utf8") : local;
+    }
     let pending = this._readFiles.get(target);
     if (!pending) {
       pending = (async () => {
@@ -236,6 +359,9 @@ class WebdavBackend {
 
           if (res.status !== 200 && res.status !== 206) {
             throw mapError(res.status, "readFile");
+          }
+          if (res.status === 200 && this.mirror && this._readFiles.get(target) === pending) {
+            await this._rememberRead(key, res);
           }
           return res.body;
         } finally {
@@ -254,6 +380,27 @@ class WebdavBackend {
     return Buffer.from(body);
   }
 
+  // Keeps a fetched body when the response identifies the same version the
+  // metadata describes (or newer metadata can be derived from it).
+  async _rememberRead(rel, res) {
+    const known = this.mirror.get(rel);
+    const etag = strongEtag(res.headers.etag);
+    const size = res.body.length;
+    if (known && known.type === "file") {
+      if (etag && known.etag && etag !== known.etag) {
+        // The file changed since the last crawl; describe what was fetched.
+        this.mirror.setFile(rel, { size, mtime: parseDate(res.headers["last-modified"]) || known.mtime, ctime: known.ctime, etag });
+      } else if (known.size !== size) {
+        return;
+      }
+    } else if (etag) {
+      this.mirror.setFile(rel, { size, mtime: parseDate(res.headers["last-modified"]), etag });
+    } else {
+      return;
+    }
+    await this.mirror.writeBody(rel, res.body);
+  }
+
   // A single bounded GET binds the content to its HTTP entity tag. Weak or
   // absent tags remain readable, but must never be used for guarded updates.
   async readVersioned(rel, { maxBytes = 1024 * 1024 } = {}) {
@@ -268,6 +415,7 @@ class WebdavBackend {
     if (!create && (typeof etag !== "string" || !/^"[\x21\x23-\x7e\x80-\xff]*"$/.test(etag))) {
       throw Object.assign(new Error("A strong WebDAV ETag is required for safe writes"), { code: "UNSUPPORTED" });
     }
+    await this._gate();
     this.detachReads(rel);
     const res = await request("PUT", this.urlFor(rel), {
       headers: this.headers({ "Content-Type": "text/markdown; charset=utf-8",
@@ -275,6 +423,7 @@ class WebdavBackend {
       body: Buffer.from(data, "utf8"), timeout: this.timeout, insecure: this.insecure,
     });
     if (![200, 201, 204].includes(res.status)) throw mapError(res.status, "conditionalWrite");
+    if (this.mirror) this.mirror.deleteSubtree(String(rel).replace(/^\/+|\/+$/g, ""));
   }
 
   async access(rel) {
@@ -332,7 +481,7 @@ class WebdavBackend {
   // (1065 round-trips, 3.5s on a 1064-file vault); Depth: infinity returns the
   // same data in one round-trip.
   async listTree(options = {}) {
-    return listTree(this.origin + this.basePath, {
+    const listed = await listTree(this.origin + this.basePath, {
       session: this,
       username: this.username,
       password: this.password,
@@ -341,6 +490,9 @@ class WebdavBackend {
       isIgnored: options.isIgnored,
       maxDirectories: options.maxDirectories,
     });
+    // Only an unfiltered complete listing describes the whole vault.
+    if (!options.isIgnored) this._adoptListing(listed);
+    return listed;
   }
 
   // --- writes ---------------------------------------------------------------
@@ -351,8 +503,19 @@ class WebdavBackend {
     const body = Buffer.isBuffer(data)
       ? data
       : Buffer.from(String(data), encoding === "binary" ? "binary" : "utf8");
+    const key = String(rel || "").replace(/^\/+|\/+$/g, "");
+    const { conflict } = await this._gate(key);
+    if (conflict) {
+      // Another device saved this file after the snapshot this edit was based
+      // on. Keep both: the server copy stays, this edit becomes a sibling.
+      const copy = this._conflictPath(key);
+      console.warn("[webdav] remote change detected; saving local edit as", copy);
+      return this.writeFile(copy, body);
+    }
 
     this.detachReads(rel);
+    // Reads during the PUT must not be served the previous local body.
+    this._invalidate(key);
     const res = await request("PUT", this.urlFor(rel), {
       headers: this.headers({ "Content-Type": "application/octet-stream" }),
       body,
@@ -361,14 +524,22 @@ class WebdavBackend {
     });
 
     if (res.status < 200 || res.status >= 300) {
+      if (this.mirror) this.mirror.deleteSubtree(key);
       throw mapError(res.status, "writeFile");
     }
+    await this._recordWrite(key, body, res);
   }
 
   // WebDAV has no append. Read-modify-write is the only option and it is not
   // atomic; callers that care about durability must serialise through the
   // existing coalescer.
   async appendFile(rel, data, encoding) {
+    const key = String(rel || "").replace(/^\/+|\/+$/g, "");
+    if ((await this._gate(key)).conflict) {
+      const err = new Error("EBUSY: file changed on another device; refresh before appending");
+      err.code = "EBUSY";
+      throw err;
+    }
     this.detachReads(rel);
     let existing = Buffer.alloc(0);
 
@@ -388,6 +559,7 @@ class WebdavBackend {
   }
 
   async mkdir(rel) {
+    await this._gate();
     this.detachReads(rel);
     const res = await request("MKCOL", this.urlFor(rel), {
       headers: this.headers(),
@@ -413,10 +585,20 @@ class WebdavBackend {
     if (res.status < 200 || res.status >= 300) {
       throw mapError(res.status, "mkdir");
     }
+    this._invalidate(rel);
+  }
+
+  // Drops mirror metadata for a changed path; the next stat asks the server
+  // and the next poll restores an authoritative entry.
+  _invalidate(...rels) {
+    if (!this.mirror) return;
+    for (const rel of rels) this.mirror.deleteSubtree(String(rel || "").replace(/^\/+|\/+$/g, ""));
   }
 
   async rename(fromRel, toRel_) {
+    await this._gate();
     this.detachReads(fromRel, toRel_);
+    this._invalidate(fromRel, toRel_);
     const res = await request("MOVE", this.urlFor(fromRel), {
       headers: this.headers({
         Destination: this.urlFor(toRel_),
@@ -439,7 +621,9 @@ class WebdavBackend {
   }
 
   async copyFile(fromRel, toRel_) {
+    await this._gate();
     this.detachReads(toRel_);
+    this._invalidate(toRel_);
     const res = await request("COPY", this.urlFor(fromRel), {
       headers: this.headers({
         Destination: this.urlFor(toRel_),
@@ -468,7 +652,9 @@ class WebdavBackend {
   }
 
   async unlink(rel) {
+    await this._gate();
     this.detachReads(rel);
+    this._invalidate(rel);
     const res = await request("DELETE", this.urlFor(rel), {
       headers: this.headers(),
       timeout: this.timeout,
@@ -523,7 +709,9 @@ class WebdavBackend {
   }
 
   async utimes(rel, atime, mtime) {
+    await this._gate();
     this.detachReads(rel);
+    this._invalidate(rel);
     const stamp = new Date(mtime instanceof Date ? mtime : mtime * 1000).toUTCString();
     const body =
       '<?xml version="1.0" encoding="utf-8"?>' +

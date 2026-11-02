@@ -99,6 +99,52 @@ function logIgnoreSuggestions(vaultId, tree) {
   }
 }
 
+// How long bootstrap waits for a live WebDAV crawl before booting from the
+// persisted listing. A LAN crawl usually finishes within this, so the client
+// gets fresh metadata; a slow link boots from the snapshot and reconciles.
+const SNAPSHOT_WAIT_MS = 1500;
+
+// vaultId -> live listing finished after a snapshot boot, consumed once by the
+// reconcile it triggers so that reconcile does not crawl the server again.
+const liveHandoff = new Map();
+
+function delay(ms) {
+  return new Promise((resolve) => {
+    const t = setTimeout(resolve, ms);
+    if (typeof t.unref === "function") t.unref();
+  });
+}
+
+async function listRemote(vaultId, backend) {
+  const handed = liveHandoff.get(vaultId);
+  liveHandoff.delete(vaultId);
+  // A handoff the reconcile never consumed must not stand in for fresh data later.
+  if (handed && Date.now() - handed.at < 60000) {
+    return handed.listed;
+  }
+
+  if (!backend.canServeSnapshot || !backend.canServeSnapshot()) {
+    return backend.listTree();
+  }
+
+  const live = backend.listTree();
+  const first = await Promise.race([live, delay(SNAPSHOT_WAIT_MS).then(() => null)]);
+
+  if (first) {
+    return first;
+  }
+
+  console.log(`[webdav] vault=${vaultId} booting from local snapshot; live crawl continues`);
+  live.then(async (listed) => {
+    liveHandoff.set(vaultId, { listed, at: Date.now() });
+    // Reconcile only once the snapshot-based entry is in place.
+    await getOrBuild(vaultId).catch(() => {});
+    require("./reconcile").scheduleReconcile(vaultId);
+  }).catch((e) => console.warn(`[webdav] vault=${vaultId} live crawl after snapshot boot failed:`, e.message));
+
+  return backend.snapshotListing();
+}
+
 // A mounted WebDAV vault is crawled with one Depth: infinity PROPFIND instead
 // of the per-entry walk below: the walk issues one stat per file plus one
 // readdir per directory, which over the network is orders of magnitude slower.
@@ -111,7 +157,7 @@ async function crawlVaultTree(vaultId, vaultPath) {
 
   // Share the complete in-progress snapshot with the remote watcher. Filter
   // locally so ignore callbacks do not split otherwise identical DAV scans.
-  const listed = await remote.backend.listTree();
+  const listed = await listRemote(vaultId, remote.backend);
 
   if (listed.stats?.truncated) {
     throw new Error("WebDAV 目录扫描被截断，无法生成完整快照");

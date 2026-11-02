@@ -311,20 +311,79 @@ export function prefetchVaultContent(
   }
 
   const totalBudget = prefetchByteBudget(contentCache);
-  const { priority, bulk } = selectPrefetchTargets(tree, totalBudget);
-
-  const priorityDone = runBatches(
-    vaultId,
-    priority,
-    contentCache,
-    "priority",
-    options.onProgress,
-  );
+  let slices;
+  async function select() {
+    let targets = tree;
+    const listPath = ".obsidian/community-plugins.json";
+    if (options.enabledPluginsOnly && tree[listPath]?.type === "file") {
+      // Read the live enablement list and every manifest in one request, never
+      // an old IDB copy or a tree timestamp. community-plugins.json lists plugin
+      // ids, and a plugin's folder name need not equal its id (e.g. folder
+      // "Components" with id "components"), so folders are mapped through
+      // manifest.json. Unknown enablement must not exclude any plugin.
+      try {
+        const manifestPaths = Object.keys(tree).filter((path) =>
+          tree[path]?.type === "file" && /^\.obsidian\/plugins\/[^/]+\/manifest\.json$/.test(path));
+        const coordinator = readCoordinator(contentCache, vaultId);
+        const entries = [listPath, ...manifestPaths].map((path) => ({ path, entry: coordinator.claim(path) }));
+        const owned = entries.filter(({ entry }) => entry.owner);
+        if (owned.length) {
+          try {
+            const result = await fetchBatch(vaultId, owned.map(({ path }) => path));
+            for (const { path, entry } of owned) {
+              const body = result.files?.[path];
+              if (typeof body === "string") entry.resolve(body);
+              else entry.reject(new Error("Missing " + path));
+            }
+          } catch (error) {
+            for (const { entry } of owned) entry.reject(error);
+          }
+        }
+        const [listEntry, ...manifestEntries] = entries;
+        const ids = JSON.parse(await listEntry.entry.promise);
+        if (listEntry.entry.version === contentCache.pathUpdates(listPath) && Array.isArray(ids) && ids.every(id => typeof id === "string" && id.length > 0 && !/[\\/\\\\]/.test(id))) {
+          const enabledIds = new Set(ids);
+          const enabledFolders = new Set();
+          // Manifests read here are already in the content cache; do not fetch them again.
+          const fetched = new Set();
+          await Promise.all(manifestEntries.map(async ({ path, entry }) => {
+            const folder = path.split("/")[2];
+            try {
+              const body = await entry.promise;
+              fetched.add(path);
+              const manifest = JSON.parse(body);
+              // A manifest without a usable id keeps its folder warm.
+              if (typeof manifest?.id !== "string" || !manifest.id || enabledIds.has(manifest.id)) enabledFolders.add(folder);
+            } catch {
+              enabledFolders.add(folder);
+            }
+          }));
+          const hasManifest = new Set(manifestEntries.map(({ path }) => path.split("/")[2]));
+          targets = Object.fromEntries(Object.entries(tree).filter(([path]) => {
+            // Manifests stay warm: Obsidian enumerates installed plugins as well.
+            const match = /^\.obsidian\/plugins\/([^/]+)\/(main\.js|styles\.css|data\.json)$/.exec(path);
+            if (path === listPath || fetched.has(path)) return false;
+            if (!match) return true;
+            // Without a manifest Obsidian cannot load the folder; keep prior behaviour.
+            return !hasManifest.has(match[1]) ? enabledIds.has(match[1]) : enabledFolders.has(match[1]);
+          }));
+        }
+      } catch {
+        // Unknown enablement must not exclude any plugin from warmup.
+      }
+    }
+    return selectPrefetchTargets(targets, totalBudget);
+  }
+  const selected = options.enabledPluginsOnly ? select() : Promise.resolve(selectPrefetchTargets(tree, totalBudget));
+  const priorityDone = selected.then(result => {
+    slices = result;
+    return runBatches(vaultId, slices.priority, contentCache, "priority", options.onProgress);
+  });
 
   // Bulk streams after priority so it does not contend for connections while boot waits on priority, and swallows its own rejection.
   const bulkDone = priorityDone
     .catch(() => {})
-    .then(() => runBatches(vaultId, bulk, contentCache, "bulk"))
+    .then(() => slices && runBatches(vaultId, slices.bulk, contentCache, "bulk"))
     .catch((e) => {
       console.warn("[ignis] Prefetch bulk failed:", e && e.message);
     });

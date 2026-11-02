@@ -60,6 +60,19 @@ router.post("/webdav/disable", async (req, res) => {
   res.json({ ok: true, disabled, localVault: Object.keys(config.vaults)[0] || "" });
 });
 
+// POST /api/vault/webdav/visibility {vault, client, visible}
+// Client pages report foreground/background so a mounted WebDAV vault stops
+// polling while nobody can see it, and re-checks at once when one returns.
+router.post("/webdav/visibility", (req, res) => {
+  res.set("Cache-Control", "no-store");
+  const { vault, client, visible } = req.body || {};
+  if (typeof vault !== "string" || typeof client !== "string" || client.length > 64 || typeof visible !== "boolean") {
+    return res.status(400).json({ error: "Invalid visibility report" });
+  }
+  const applied = require("../webdav/remote-watcher").setVisibility(vault, client, visible);
+  res.json({ ok: true, applied });
+});
+
 // GET /api/vault/list - returns all discovered vaults (re-scans on each call)
 router.get("/list", (req, res) => {
   config.refreshVaults();

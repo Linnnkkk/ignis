@@ -53,6 +53,107 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+describe("enabled plugin startup selection", () => {
+  it("falls back to all plugins if the enablement list changes during its read", async () => {
+    const listPath = ".obsidian/community-plugins.json";
+    const pluginPath = ".obsidian/plugins/off/data.json";
+    let version = 0;
+    const cache = makeCache();
+    cache.pathUpdates = path => path === listPath ? version : 0;
+    const requests = [];
+    globalThis.fetch = vi.fn(async (_url, init) => {
+      const paths = JSON.parse(init.body).paths;
+      requests.push(...paths);
+      version++;
+      return { ok: true, json: async () => ({ files: Object.fromEntries(paths.map(p => [p, p === listPath ? '[]' : "fresh"])) }) };
+    });
+    await prefetchVaultContent("v", { [listPath]: { type: "file", size: 2 }, [pluginPath]: { type: "file", size: 10 } }, cache, { enabledPluginsOnly: true }).bulk;
+    expect(requests).toContain(pluginPath);
+  });
+  it.each(['["on"]', '[]', 'invalid', '{}', '[1]', '["../off"]'])("uses a valid live list or preserves full warmup: %s", async list => {
+    const listPath = ".obsidian/community-plugins.json";
+    const paths = [listPath, ...["on", "off"].flatMap(id => ["main.js", "styles.css", "data.json", "manifest.json"].map(name => `.obsidian/plugins/${id}/${name}`)), "Note.md"];
+    const t = Object.fromEntries(paths.map(p => [p, { type: "file", size: 10 }]));
+    const requests = [];
+    globalThis.fetch = vi.fn(async (url, init) => {
+      if (url === "/api/fs/batch-read") {
+        const batch = JSON.parse(init.body).paths;
+        requests.push(...batch);
+        const body = p => p === listPath ? list
+          : p.endsWith("/manifest.json") ? JSON.stringify({ id: p.split("/")[2] }) : "fresh";
+        return { ok: true, json: async () => ({ files: Object.fromEntries(batch.map(p => [p, body(p)])) }) };
+      }
+      const p = new URL(url, "http://test").searchParams.get("path");
+      requests.push(p);
+      return { ok: true, status: 200, headers: { get: () => "" }, text: async () => "bundle" };
+    });
+    const cache = makeCache();
+    await prefetchVaultContent("v", t, cache, { enabledPluginsOnly: true }).bulk;
+    const valid = list === '["on"]' || list === '[]';
+    expect(requests.includes(".obsidian/plugins/off/main.js")).toBe(!valid);
+    expect(requests.includes(".obsidian/plugins/off/data.json")).toBe(!valid);
+    expect(requests.includes(".obsidian/plugins/on/main.js")).toBe(list !== '[]');
+    expect(requests).toContain(".obsidian/plugins/off/manifest.json");
+    expect(requests).toContain("Note.md");
+    expect(cache.store.get(listPath)).toBe(list);
+    if (valid) expect(requests.filter(p => p === listPath)).toHaveLength(1);
+  });
+});
+
+describe("enabled plugin ids versus folder names", () => {
+  const listPath = ".obsidian/community-plugins.json";
+  function run(manifests, list) {
+    const folders = Object.keys(manifests);
+    const paths = [listPath, ...folders.flatMap(f => ["main.js", "data.json", "manifest.json"].map(n => `.obsidian/plugins/${f}/${n}`))];
+    const t = Object.fromEntries(paths.map(p => [p, { type: "file", size: 10 }]));
+    const requests = [];
+    globalThis.fetch = vi.fn(async (url, init) => {
+      if (url === "/api/fs/batch-read") {
+        const batch = JSON.parse(init.body).paths;
+        requests.push(...batch);
+        const body = p => p === listPath ? list
+          : p.endsWith("/manifest.json") ? manifests[p.split("/")[2]] : "fresh";
+        return { ok: true, json: async () => ({ files: Object.fromEntries(batch.map(p => [p, body(p)])) }) };
+      }
+      requests.push(new URL(url, "http://test").searchParams.get("path"));
+      return { ok: true, status: 200, headers: { get: () => "" }, text: async () => "bundle" };
+    });
+    return prefetchVaultContent("v", t, makeCache(), { enabledPluginsOnly: true }).bulk.then(() => requests);
+  }
+
+  it("warms an enabled plugin whose folder name differs from its id", async () => {
+    // Real vault: folder "Components" holds id "components"; folder "obsidian-form-flow" holds "form-flow".
+    const requests = await run({
+      Components: JSON.stringify({ id: "components" }),
+      "obsidian-form-flow": JSON.stringify({ id: "form-flow" }),
+      disabled: JSON.stringify({ id: "disabled" }),
+    }, '["components","form-flow"]');
+    expect(requests).toContain(".obsidian/plugins/Components/main.js");
+    expect(requests).toContain(".obsidian/plugins/obsidian-form-flow/main.js");
+    expect(requests).toContain(".obsidian/plugins/obsidian-form-flow/data.json");
+    expect(requests).not.toContain(".obsidian/plugins/disabled/main.js");
+    expect(requests).toContain(".obsidian/plugins/disabled/manifest.json");
+    expect(requests.filter(p => p === listPath)).toHaveLength(1);
+  });
+
+  it("keeps a plugin warm when its manifest is unreadable or lacks an id", async () => {
+    const requests = await run({ broken: "{not json", noid: "{}", off: JSON.stringify({ id: "off" }) }, "[]");
+    expect(requests).toContain(".obsidian/plugins/broken/main.js");
+    expect(requests).toContain(".obsidian/plugins/noid/main.js");
+    expect(requests).not.toContain(".obsidian/plugins/off/main.js");
+  });
+
+  it("reads the list and all manifests in a single request before priority", async () => {
+    const calls = [];
+    const manifests = { a: JSON.stringify({ id: "a" }), b: JSON.stringify({ id: "b" }) };
+    const origRun = run(manifests, '["a"]');
+    const requests = await origRun;
+    calls.push(...globalThis.fetch.mock.calls.filter(([url]) => url === "/api/fs/batch-read").map(([, init]) => JSON.parse(init.body).paths));
+    expect(calls[0]).toEqual(expect.arrayContaining([listPath, ".obsidian/plugins/a/manifest.json", ".obsidian/plugins/b/manifest.json"]));
+    expect(requests.filter(p => p.endsWith("/manifest.json"))).toHaveLength(2);
+  });
+});
+
 describe("prefetchVaultContent slicing", () => {
   it("fetches the priority slice before the bulk slice", async () => {
     const result = prefetchVaultContent("v", tree, makeCache());

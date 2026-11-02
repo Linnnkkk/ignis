@@ -15,6 +15,7 @@
 
 const path = require("path");
 const fs = require("fs");
+const crypto = require("crypto");
 const { WebdavBackend } = require("./backend");
 
 const CONFIG_NAME = "remote-vaults.json";
@@ -111,10 +112,16 @@ function load({ vaultRoot, dataRoot }) {
     let backend;
 
     try {
+      // The local mirror is keyed by vault, address and account (never the
+      // password), so switching servers or accounts cannot reuse bodies.
+      const mirrorKey = crypto.createHash("sha256")
+        .update(JSON.stringify([spec.id, String(spec.url), spec.username || ""]))
+        .digest("hex").slice(0, 32);
       backend = new WebdavBackend(spec.url, {
         username: spec.username || "",
         password: spec.password || "",
         insecure: Boolean(spec.insecure),
+        cacheDir: dataRoot ? path.join(dataRoot, "webdav-mirror", mirrorKey) : undefined,
       });
     } catch (e) {
       console.error("[webdav] Invalid URL for vault", spec.id, e.message);

@@ -65,13 +65,14 @@ describe("remote refresh after a write", () => {
     let finish;
     const listTree = vi.fn().mockResolvedValueOnce({ tree: {} }).mockImplementation(() => new Promise((resolve) => { finish = resolve; }));
     await start("slow", { listTree });
-    await vi.advanceTimersByTimeAsync(5000);
+    await vi.advanceTimersByTimeAsync(10000);
     expect(listTree).toHaveBeenCalledTimes(2);
-    await vi.advanceTimersByTimeAsync(20000);
+    await vi.advanceTimersByTimeAsync(60000);
     expect(listTree).toHaveBeenCalledTimes(2);
     finish({ tree: {} });
     await vi.advanceTimersByTimeAsync(0);
-    await vi.advanceTimersByTimeAsync(4999);
+    // An unchanged scan doubles the wait (10s -> 20s).
+    await vi.advanceTimersByTimeAsync(19999);
     expect(listTree).toHaveBeenCalledTimes(2);
     await vi.advanceTimersByTimeAsync(1);
     expect(listTree).toHaveBeenCalledTimes(3);

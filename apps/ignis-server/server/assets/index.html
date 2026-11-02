@@ -105,7 +105,7 @@
 
   var started = false;
 
-  function start() {
+  function start(reason) {
     if (started) {
       return;
     }
@@ -113,19 +113,28 @@
     started = true;
     // Tell the shim's progress writer to stop touching the splash label now that we own it.
     window.__ignisBootStarted = true;
+    var stats = window.__ignisBootStats;
+    if (stats) {
+      stats.scriptStartReason = reason;
+      stats.scriptStartMs = performance.now() - stats.startedAt;
+    }
+    console.info("[ignis] Obsidian script start", reason);
+    setTimeout(function () {
+      console.info("[ignis] Startup blocking reads", window.__ignisSyncReadStats || { count: 0 });
+    }, 10000);
     appendScripts();
   }
 
-  var timer = setTimeout(start, 3000);
+  var timer = setTimeout(function () { start("priority-timeout"); }, 3000);
 
   ready.then(
     function () {
       clearTimeout(timer);
-      start();
+      start("priority-ready");
     },
     function () {
       clearTimeout(timer);
-      start();
+      start("priority-error");
     },
   );
 })();

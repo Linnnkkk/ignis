@@ -11,10 +11,16 @@
 
 const { watcher } = require("@ignis/server-core");
 
-// Wait five seconds after a completed scan. Slow crawls never overlap and do
-// not start a new full scan immediately after finishing the previous one.
-const DEFAULT_INTERVAL_MS = 5000;
+// Wait after a completed scan. Slow crawls never overlap and do not start a new
+// full scan immediately after finishing the previous one. Each scan without
+// changes doubles the wait up to MAX_IDLE_INTERVAL_MS: a crawl without
+// Depth: infinity costs one PROPFIND per directory, so a fixed short interval
+// turns an idle open vault into a constant download. Any change, or the app
+// returning to the foreground, resets it.
+const DEFAULT_INTERVAL_MS = 10000;
 const MIN_INTERVAL_MS = 3000;
+const MAX_IDLE_INTERVAL_MS = 5 * 60 * 1000;
+const MAX_TRACKED_CLIENTS = 64;
 // A mass change (branch switch, bulk import) would otherwise flood the socket.
 const MAX_EVENTS_PER_POLL = 200;
 
@@ -79,8 +85,26 @@ function diff(previous, next) {
   return events;
 }
 
+// Every client page reports its visibility. Polling pauses only when at least
+// one client reported and none is visible; clients that never report keep the
+// previous always-poll behaviour.
+function isPaused(entry) {
+  if (!entry.clients || entry.clients.size === 0) return false;
+  for (const visible of entry.clients.values()) {
+    if (visible) return false;
+  }
+  return true;
+}
+
+function nextInterval(entry, result) {
+  const base = entry.baseIntervalMs || entry.intervalMs;
+  if (result && (result.events > 0 || result.remaining > 0)) return base;
+  if (result && result.skipped) return entry.intervalMs;
+  return Math.min(MAX_IDLE_INTERVAL_MS, Math.max(base, entry.intervalMs * 2));
+}
+
 async function pollOnce(vaultId, entry) {
-  if (entry.stopped || !watcher.hasListeners(vaultId)) {
+  if (entry.stopped || isPaused(entry) || !watcher.hasListeners(vaultId)) {
     return { skipped: true, events: 0 };
   }
 
@@ -157,7 +181,8 @@ async function start(vaultId, backend, options = {}) {
     Number.isFinite(configuredInterval) && configuredInterval > 0 ? configuredInterval : DEFAULT_INTERVAL_MS);
 
   // Register before the initial network await so disable can cancel startup.
-  const entry = { backend, snapshot: null, intervalMs: requestedInterval, timer: null, running: false, refreshTask: null, stopped: false };
+  const entry = { backend, snapshot: null, intervalMs: requestedInterval, baseIntervalMs: requestedInterval,
+    clients: new Map(), timer: null, running: false, refreshTask: null, stopped: false };
   pollers.set(vaultId, entry);
   let snapshot = null;
 
@@ -177,20 +202,46 @@ async function start(vaultId, backend, options = {}) {
 
   const arm = () => {
     if (entry.stopped) return;
+    clearTimeout(entry.timer);
     entry.timer = setTimeout(async () => {
+      let result;
       try {
-        await refresh(vaultId);
+        result = await refresh(vaultId);
       } finally {
+        entry.intervalMs = nextInterval(entry, result);
         arm();
       }
     }, entry.intervalMs);
     if (typeof entry.timer.unref === "function") entry.timer.unref();
   };
+  entry.arm = arm;
   arm();
 
   pollers.set(vaultId, entry);
 
   return entry;
+}
+
+// A client page became visible or hidden. Becoming visible polls at once and
+// restarts the short interval, so edits made elsewhere show up promptly.
+function setVisibility(vaultId, clientId, visible) {
+  const entry = pollers.get(vaultId);
+  if (!entry || entry.stopped || typeof clientId !== "string" || !clientId) return false;
+  const wasPaused = isPaused(entry);
+  entry.clients.delete(clientId);
+  entry.clients.set(clientId, Boolean(visible));
+  while (entry.clients.size > MAX_TRACKED_CLIENTS) {
+    entry.clients.delete(entry.clients.keys().next().value);
+  }
+  if (visible && entry.arm) {
+    entry.intervalMs = entry.baseIntervalMs;
+    clearTimeout(entry.timer);
+    entry.timer = null;
+    refresh(vaultId).finally(() => entry.arm());
+  } else if (!wasPaused && isPaused(entry)) {
+    console.log(`[webdav] vault=${vaultId} all clients hidden; polling paused`);
+  }
+  return true;
 }
 
 function stop(vaultId) {
@@ -201,7 +252,7 @@ function stop(vaultId) {
   }
 
   entry.stopped = true;
-  clearInterval(entry.timer);
+  clearTimeout(entry.timer);
   pollers.delete(vaultId);
 
   return true;
@@ -216,6 +267,7 @@ function stopAll() {
 module.exports = {
   start,
   refresh,
+  setVisibility,
   stop,
   stopAll,
   diff,
@@ -223,5 +275,7 @@ module.exports = {
   pollOnce,
   DEFAULT_INTERVAL_MS,
   MIN_INTERVAL_MS,
+  MAX_IDLE_INTERVAL_MS,
   MAX_EVENTS_PER_POLL,
+  nextInterval,
 };
