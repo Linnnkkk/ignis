@@ -16,6 +16,7 @@ import { initNativeMenuGuard } from "./guards/native-menu-guard.js";
 import { initSettingsWindowGuard } from "./guards/settings-window-guard.js";
 import { initSpellcheckGuard } from "./guards/spellcheck-guard.js";
 import { initPopoutGuard } from "./guards/popout-guard.js";
+import { installPluginTimingDiagnostics } from "./diagnostics/plugin-timing.js";
 
 let bootstrapVirtualPlugins = [];
 
@@ -305,6 +306,8 @@ export function initialize() {
     return typeof data === "string" ? patched : new TextEncoder().encode(patched);
   });
   resolveVaultId();
+  // Diagnostic build: report per-plugin startup cost on screen.
+  installPluginTimingDiagnostics();
 
   const bootStats = window.__ignisBootStats = { startedAt: performance.now() };
   const bootstrap = fetchBootstrap();
