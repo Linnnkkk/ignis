@@ -23570,8 +23570,11 @@ var require_compression = __commonJS({
 // packages/server-core/src/write-coalescer.js
 var require_write_coalescer = __commonJS({
   "packages/server-core/src/write-coalescer.js"(exports2, module2) {
-    var fs2 = require("fs");
     var path2 = require("path");
+    var fs2 = require("fs");
+    function setFs(impl) {
+      fs2 = impl || require("fs");
+    }
     var FLUSH_TIMEOUT_MS = 1e4;
     var MAX_FLUSH_ATTEMPTS = 6;
     var FLUSH_RETRY_BACKOFF_MS = [2e3, 4e3, 8e3, 16e3, 3e4];
@@ -23859,6 +23862,7 @@ var require_write_coalescer = __commonJS({
       onFlushGiveUp,
       onFlushSuccess,
       configure,
+      setFs,
       _reset
     };
   }
@@ -30487,6 +30491,32 @@ var require_watcher = __commonJS({
     function offWatcherRebuild(fn) {
       rebuildListeners.delete(fn);
     }
+    function emitEvent(vaultId, event) {
+      const entry = vaultWatchers.get(vaultId);
+      if (!entry) {
+        return false;
+      }
+      cancelIdleStop(entry);
+      for (const fn of entry.listeners) {
+        try {
+          fn(event);
+        } catch (e) {
+          console.error("[watcher] Listener error:", e);
+        }
+      }
+      for (const fn of globalListeners) {
+        try {
+          fn(vaultId, event);
+        } catch (e) {
+          console.error("[watcher] Global listener error:", e);
+        }
+      }
+      return true;
+    }
+    function hasListeners(vaultId) {
+      const entry = vaultWatchers.get(vaultId);
+      return Boolean(entry && entry.listeners.size > 0);
+    }
     function addListener(vaultId, fn) {
       const entry = vaultWatchers.get(vaultId);
       if (entry) {
@@ -30520,6 +30550,8 @@ var require_watcher = __commonJS({
     }
     module2.exports = {
       configure,
+      emitEvent,
+      hasListeners,
       startWatching,
       stopWatching,
       stopAll,
@@ -34566,6 +34598,1647 @@ var require_src2 = __commonJS({
   }
 });
 
+// apps/ignis-server/server/webdav/client.js
+var require_client = __commonJS({
+  "apps/ignis-server/server/webdav/client.js"(exports2, module2) {
+    var http = require("http");
+    var https = require("https");
+    var { URL: URL2 } = require("url");
+    var DEFAULT_TIMEOUT_MS = 2e4;
+    var DEFAULT_CONCURRENCY = 6;
+    var MAX_XML_BYTES = 32 * 1024 * 1024;
+    var PROPFIND_BODY = '<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getcontentlength/><d:getlastmodified/><d:creationdate/><d:getetag/></d:prop></d:propfind>';
+    var WebdavError = class extends Error {
+      constructor(message, status) {
+        super(message);
+        this.name = "WebdavError";
+        this.status = status || 0;
+      }
+    };
+    var agentPool = /* @__PURE__ */ new Map();
+    function agentFor(protocol, insecure) {
+      const key = protocol + (insecure ? ":insecure" : "");
+      let agent = agentPool.get(key);
+      if (!agent) {
+        const Agent = protocol === "https:" ? https.Agent : http.Agent;
+        agent = new Agent({
+          keepAlive: true,
+          maxSockets: DEFAULT_CONCURRENCY,
+          rejectUnauthorized: !insecure
+        });
+        agentPool.set(key, agent);
+      }
+      return agent;
+    }
+    function authHeader(username, password) {
+      if (!username) {
+        return null;
+      }
+      return "Basic " + Buffer.from(username + ":" + password, "utf8").toString("base64");
+    }
+    function request(method, target, options = {}) {
+      const {
+        headers = {},
+        body = null,
+        timeout = DEFAULT_TIMEOUT_MS,
+        insecure = false,
+        maxBytes = MAX_XML_BYTES
+      } = options;
+      return new Promise((resolve, reject) => {
+        let url;
+        try {
+          url = new URL2(target);
+        } catch (e) {
+          reject(new WebdavError("Invalid WebDAV URL"));
+          return;
+        }
+        if (url.protocol !== "http:" && url.protocol !== "https:") {
+          reject(new WebdavError("WebDAV URL must use http or https"));
+          return;
+        }
+        const sentHeaders = Object.assign({}, headers);
+        if (body !== null) {
+          sentHeaders["Content-Length"] = Buffer.byteLength(body);
+        }
+        const req = httpRequest(url, method, sentHeaders, insecure, timeout, resolve, reject, maxBytes);
+        if (req === null) {
+          return;
+        }
+        if (body !== null) {
+          req.write(body);
+        }
+        req.end();
+      });
+    }
+    function httpRequest(url, method, headers, insecure, timeout, resolve, reject, maxBytes) {
+      const transport = url.protocol === "https:" ? https : http;
+      let req;
+      try {
+        req = transport.request(
+          {
+            method,
+            hostname: url.hostname.replace(/^\[|\]$/g, ""),
+            port: url.port || void 0,
+            path: url.pathname + url.search,
+            headers,
+            agent: agentFor(url.protocol, insecure),
+            rejectUnauthorized: !insecure
+          },
+          (res) => {
+            const chunks = [];
+            let size = 0;
+            let settled = false;
+            const fail = (err) => {
+              if (settled) {
+                return;
+              }
+              settled = true;
+              res.destroy();
+              reject(err);
+            };
+            res.on("data", (chunk) => {
+              size += chunk.length;
+              if (size > maxBytes) {
+                fail(new WebdavError("WebDAV response too large", res.statusCode));
+                return;
+              }
+              chunks.push(chunk);
+            });
+            res.on("end", () => {
+              if (settled) {
+                return;
+              }
+              settled = true;
+              resolve({
+                status: res.statusCode,
+                headers: res.headers,
+                body: Buffer.concat(chunks)
+              });
+            });
+            res.on("error", fail);
+          }
+        );
+      } catch (e) {
+        reject(new WebdavError("WebDAV request could not start"));
+        return null;
+      }
+      req.setTimeout(timeout, () => {
+        req.destroy(new WebdavError("WebDAV request timed out"));
+      });
+      req.on("error", (e) => {
+        reject(
+          e instanceof WebdavError ? e : new WebdavError("WebDAV request failed: " + (e.code || e.message))
+        );
+      });
+      return req;
+    }
+    function stripPrefixes(xml) {
+      return xml.replace(/<(\/?)[A-Za-z0-9_.-]+:/g, "<$1");
+    }
+    function decodeEntities(text) {
+      return text.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&#(\d+);/g, (_2, code) => String.fromCodePoint(Number(code))).replace(/&amp;/g, "&");
+    }
+    function safeDecode(value) {
+      try {
+        return decodeURIComponent(value);
+      } catch (e) {
+        return value;
+      }
+    }
+    function firstMatch(block, tag) {
+      const match = block.match(
+        new RegExp("<" + tag + "(?:\\s[^>]*)?>([\\s\\S]*?)</" + tag + ">", "i")
+      );
+      return match ? decodeEntities(match[1]).trim() : "";
+    }
+    function parseDate(value) {
+      if (!value) {
+        return 0;
+      }
+      const ms = Date.parse(value);
+      return Number.isFinite(ms) ? ms : 0;
+    }
+    function propBlocks(block) {
+      const out = [];
+      const re = /<propstat(\s[^>]*)?>([\s\S]*?)<\/propstat>/gi;
+      let match;
+      while ((match = re.exec(block)) !== null) {
+        const inner = match[2];
+        const status = firstMatch(inner, "status");
+        const ok = status === "" || / 200\b/.test(status);
+        if (!ok) {
+          continue;
+        }
+        const prop = inner.match(/<prop(\s[^>]*)?>([\s\S]*?)<\/prop>/i);
+        out.push(prop ? prop[2] : inner);
+      }
+      return out;
+    }
+    function parseMultistatus(xml) {
+      const normalized = stripPrefixes(xml);
+      const results = [];
+      const re = /<response(\s[^>]*)?>([\s\S]*?)<\/response>/gi;
+      let match;
+      while ((match = re.exec(normalized)) !== null) {
+        const block = match[2];
+        const href = firstMatch(block, "href");
+        if (href === "") {
+          continue;
+        }
+        const responseStatus = firstMatch(block.replace(/<propstat(?:\s[^>]*)?>[\s\S]*?<\/propstat>/gi, ""), "status");
+        if (responseStatus && !/\s2\d\d\b/.test(responseStatus)) {
+          const status = Number(responseStatus.match(/\s(\d{3})\b/)?.[1]);
+          if (status === 404 || status === 410)
+            continue;
+          throw new WebdavError("WebDAV resource failed inside multistatus", status || 502);
+        }
+        const properties = propBlocks(block);
+        if (properties.length === 0) {
+          const statuses = Array.from(
+            block.matchAll(/<status(?:\s[^>]*)?>([^<]*)<\/status>/gi),
+            (match2) => Number(match2[1].match(/\s(\d{3})\b/)?.[1])
+          );
+          const failure = statuses.find((status) => status !== 404 && status !== 410);
+          if (failure || statuses.length === 0) {
+            throw new WebdavError("WebDAV resource has no successful properties", failure || 502);
+          }
+          continue;
+        }
+        let isDir = false;
+        let size = 0;
+        let mtime = 0;
+        let ctime = 0;
+        let etag = "";
+        for (const prop of properties) {
+          if (/<collection\s*\/?>/i.test(prop) || /<collection[\s>]/i.test(prop)) {
+            isDir = true;
+          }
+          const length = firstMatch(prop, "getcontentlength");
+          if (length !== "" && /^\d+$/.test(length)) {
+            size = Number(length);
+          }
+          mtime = parseDate(firstMatch(prop, "getlastmodified")) || mtime;
+          ctime = parseDate(firstMatch(prop, "creationdate")) || ctime;
+          etag = firstMatch(prop, "getetag") || etag;
+        }
+        results.push({ href, isDir, size, mtime, ctime, etag });
+      }
+      return results;
+    }
+    function toRelPath(href, basePath) {
+      let pathname = href;
+      if (/^[a-z][a-z0-9+.-]*:\/\//i.test(href)) {
+        try {
+          pathname = new URL2(href).pathname;
+        } catch (e) {
+          return null;
+        }
+      }
+      pathname = safeDecode(pathname.split("?")[0].split("#")[0]);
+      if (!pathname.startsWith("/")) {
+        pathname = "/" + pathname;
+      }
+      const base = basePath.endsWith("/") ? basePath.slice(0, -1) : basePath;
+      if (base !== "" && pathname !== base && !pathname.startsWith(base + "/")) {
+        return null;
+      }
+      let rel = pathname.slice(base.length);
+      rel = rel.replace(/^\/+/, "").replace(/\/+$/, "");
+      if (rel.split("/").some((part) => part === ".." || part === ".")) {
+        return null;
+      }
+      return rel;
+    }
+    function normalizeBasePath(vaultUrl) {
+      const url = new URL2(vaultUrl);
+      let pathname = safeDecode(url.pathname);
+      if (!pathname.endsWith("/")) {
+        pathname += "/";
+      }
+      return pathname;
+    }
+    function withSlash(base, rel) {
+      if (rel === "") {
+        return base;
+      }
+      return base + rel.split("/").map(encodeURIComponent).join("/") + "/";
+    }
+    function fileUrlOf(base, rel) {
+      if (rel === "") {
+        return base;
+      }
+      return base + rel.split("/").map(encodeURIComponent).join("/");
+    }
+    function fileNode(rel, entry) {
+      return {
+        type: "file",
+        size: entry.size,
+        mtime: entry.mtime,
+        ctime: entry.ctime || entry.mtime
+      };
+    }
+    var INFINITY_REJECT = /* @__PURE__ */ new Set([400, 403, 405, 409, 422, 501]);
+    var treeSessions = /* @__PURE__ */ new WeakMap();
+    var ignoreNothing = () => false;
+    function listTree(vaultUrl, options = {}) {
+      const owner = options.session || options;
+      const {
+        username = "",
+        password = "",
+        insecure = false,
+        timeout = DEFAULT_TIMEOUT_MS,
+        concurrency = DEFAULT_CONCURRENCY,
+        isIgnored = ignoreNothing,
+        maxDirectories = 5e3,
+        maxDepth = 64,
+        maxEntries = Infinity,
+        depth = "auto"
+      } = options;
+      const config2 = [vaultUrl, username, password, insecure, timeout];
+      let session = treeSessions.get(owner);
+      if (!session || !config2.every((value, i) => Object.is(value, session.config[i]))) {
+        session = { config: config2, infinityUnsupported: false, pending: [] };
+        treeSessions.set(owner, session);
+      }
+      const settings2 = [concurrency, isIgnored, maxDirectories, maxDepth, maxEntries, depth];
+      const existing = session.pending.find((scan2) => settings2.every((value, i) => Object.is(value, scan2.settings[i])));
+      if (existing)
+        return existing.task;
+      const scan = { settings: settings2 };
+      scan.task = scanTree(vaultUrl, { ...options }, session).finally(() => {
+        session.pending.splice(session.pending.indexOf(scan), 1);
+      });
+      session.pending.push(scan);
+      return scan.task;
+    }
+    async function scanTree(vaultUrl, options, session) {
+      const {
+        username = "",
+        password = "",
+        insecure = false,
+        concurrency = DEFAULT_CONCURRENCY,
+        timeout = DEFAULT_TIMEOUT_MS,
+        isIgnored = ignoreNothing,
+        maxDirectories = 5e3,
+        maxDepth = 64,
+        maxEntries = Infinity,
+        depth = "auto"
+      } = options;
+      const url = new URL2(vaultUrl);
+      if (url.protocol !== "http:" && url.protocol !== "https:") {
+        throw new WebdavError("WebDAV URL must use http or https");
+      }
+      const basePath = normalizeBasePath(vaultUrl);
+      const auth = authHeader(username, password);
+      const startedAt = Date.now();
+      const stats = { requests: 0, directories: 0, files: 0, truncated: false };
+      const origin = url.protocol + "//" + url.host;
+      const baseHeaders = {
+        Depth: "1",
+        "Content-Type": "application/xml; charset=utf-8",
+        "User-Agent": "Vitreus-WebDAV/1.4.2"
+      };
+      if (auth) {
+        baseHeaders.Authorization = auth;
+      }
+      const claim = (rel) => {
+        if (stats.directories >= maxDirectories) {
+          stats.truncated = true;
+          return false;
+        }
+        return true;
+      };
+      const listDirectory = async (rel) => {
+        const target = new URL2(
+          url.protocol + "//" + url.host + withSlash(basePath, rel)
+        ).href;
+        const res = await request("PROPFIND", target, {
+          headers: baseHeaders,
+          body: PROPFIND_BODY,
+          timeout,
+          insecure
+        });
+        stats.requests += 1;
+        if (res.status === 401) {
+          throw new WebdavError("WebDAV \u8BA4\u8BC1\u5931\u8D25\uFF08401\uFF09", 401);
+        }
+        if (res.status !== 207) {
+          throw new WebdavError("WebDAV \u76EE\u5F55\u8BFB\u53D6\u5931\u8D25\uFF08HTTP " + res.status + "\uFF09", res.status);
+        }
+        const entries = parseMultistatus(res.body.toString("utf8"));
+        const children = [];
+        for (const entry of entries) {
+          const childRel = toRelPath(entry.href, basePath);
+          if (childRel === null || childRel === "" || childRel === rel) {
+            continue;
+          }
+          const parent = childRel.includes("/") ? childRel.slice(0, childRel.lastIndexOf("/")) : "";
+          if (parent !== rel) {
+            continue;
+          }
+          children.push({ rel: childRel, entry });
+        }
+        return children;
+      };
+      const tree = {};
+      const dirMtimes = {};
+      const etags = {};
+      const visited = /* @__PURE__ */ new Set([""]);
+      const acceptEntry = (rel, entry) => {
+        if (isIgnored(rel)) {
+          return;
+        }
+        if (tree[rel] === void 0 && stats.directories + stats.files >= maxEntries) {
+          stats.truncated = true;
+          return;
+        }
+        if (entry.isDir) {
+          if (tree[rel] === void 0) {
+            stats.directories += 1;
+          }
+          tree[rel] = { type: "directory" };
+          dirMtimes[rel] = entry.mtime;
+        } else {
+          if (tree[rel] === void 0) {
+            stats.files += 1;
+          }
+          tree[rel] = fileNode(rel, entry);
+          if (entry.etag)
+            etags[rel] = entry.etag;
+          else
+            delete etags[rel];
+        }
+      };
+      let usedInfinity = false;
+      if (depth === "auto" && !session.infinityUnsupported || depth === "infinity") {
+        const target = new URL2(origin + basePath).href;
+        try {
+          const res = await request("PROPFIND", target, {
+            headers: Object.assign({}, baseHeaders, { Depth: "infinity" }),
+            body: PROPFIND_BODY,
+            timeout: Math.max(timeout, 6e4),
+            insecure,
+            maxBytes: 256 * 1024 * 1024
+          });
+          stats.requests += 1;
+          if (res.status === 207) {
+            const entries = parseMultistatus(res.body.toString("utf8"));
+            for (const entry of entries) {
+              const rel = toRelPath(entry.href, basePath);
+              if (rel === null || rel === "") {
+                continue;
+              }
+              if (isIgnored(rel))
+                continue;
+              const pathDepth = rel.split("/").length;
+              if (pathDepth > maxDepth + 1 || entry.isDir && pathDepth > maxDepth) {
+                stats.truncated = true;
+                continue;
+              }
+              if (visited.has(rel)) {
+                continue;
+              }
+              if (entry.isDir && stats.directories >= maxDirectories) {
+                stats.truncated = true;
+                continue;
+              }
+              visited.add(rel);
+              acceptEntry(rel, entry);
+            }
+            usedInfinity = true;
+          } else if (res.status === 401) {
+            throw new WebdavError("WebDAV \u8BA4\u8BC1\u5931\u8D25\uFF08401\uFF09", 401);
+          } else {
+            if (INFINITY_REJECT.has(res.status))
+              session.infinityUnsupported = true;
+            if (depth === "infinity" || !INFINITY_REJECT.has(res.status)) {
+              throw new WebdavError("WebDAV \u76EE\u5F55\u8BFB\u53D6\u5931\u8D25\uFF08HTTP " + res.status + "\uFF09", res.status);
+            }
+          }
+        } catch (e) {
+          throw e;
+        }
+      }
+      if (!usedInfinity) {
+        let frontier = [""];
+        let level = 0;
+        while (frontier.length > 0) {
+          if (level > maxDepth) {
+            stats.truncated = true;
+            break;
+          }
+          const batch = frontier;
+          frontier = [];
+          for (let i = 0; i < batch.length; i += concurrency) {
+            const slice = batch.slice(i, i + concurrency);
+            const results = await Promise.all(
+              slice.map(async (rel) => ({ rel, children: await listDirectory(rel) }))
+            );
+            for (const result of results) {
+              if (result.rel !== "") {
+                tree[result.rel] = { type: "directory" };
+              }
+              for (const child of result.children) {
+                if (child.entry.isDir) {
+                  acceptEntry(child.rel, child.entry);
+                  if (!visited.has(child.rel)) {
+                    visited.add(child.rel);
+                    if (claim(child.rel)) {
+                      frontier.push(child.rel);
+                    }
+                  }
+                } else {
+                  acceptEntry(child.rel, child.entry);
+                }
+              }
+            }
+          }
+          level += 1;
+        }
+      }
+      if (stats.truncated) {
+        throw new WebdavError("WebDAV \u76EE\u5F55\u626B\u63CF\u88AB\u622A\u65AD\uFF0C\u65E0\u6CD5\u751F\u6210\u5B8C\u6574\u5FEB\u7167");
+      }
+      if (dirMtimes[""] === void 0) {
+        dirMtimes[""] = 0;
+      }
+      return {
+        tree,
+        dirMtimes,
+        etags,
+        stats: Object.assign({}, stats, {
+          elapsedMs: Date.now() - startedAt,
+          mode: usedInfinity ? "infinity" : "depth1"
+        }),
+        basePath,
+        // Absolute URL for a vault-relative file, usable for GET.
+        fileUrlOf: (rel) => origin + fileUrlOf(basePath, rel)
+      };
+    }
+    async function readFile(vaultUrl, rel, options = {}) {
+      const {
+        username = "",
+        password = "",
+        insecure = false,
+        timeout = DEFAULT_TIMEOUT_MS,
+        ifNoneMatch = ""
+      } = options;
+      const url = new URL2(vaultUrl);
+      if (url.protocol !== "http:" && url.protocol !== "https:") {
+        throw new WebdavError("WebDAV URL must use http or https");
+      }
+      const basePath = normalizeBasePath(vaultUrl);
+      const auth = authHeader(username, password);
+      const target = url.protocol + "//" + url.host + fileUrlOf(basePath, rel);
+      const headers = { "User-Agent": "Vitreus-WebDAV/1.4.2" };
+      if (auth) {
+        headers.Authorization = auth;
+      }
+      if (ifNoneMatch) {
+        headers["If-None-Match"] = ifNoneMatch;
+      }
+      const res = await request("GET", target, {
+        headers,
+        timeout,
+        insecure,
+        maxBytes: 64 * 1024 * 1024
+      });
+      if (res.status === 401) {
+        throw new WebdavError("WebDAV \u8BA4\u8BC1\u5931\u8D25\uFF08401\uFF09", 401);
+      }
+      return {
+        status: res.status,
+        body: res.body,
+        etag: res.headers.etag || "",
+        mtime: parseDate(res.headers["last-modified"])
+      };
+    }
+    module2.exports = {
+      WebdavError,
+      listTree,
+      readFile,
+      request,
+      agentFor,
+      authHeader,
+      parseDate,
+      fileUrlOf,
+      withSlash,
+      parseMultistatus,
+      toRelPath,
+      normalizeBasePath,
+      PROPFIND_BODY,
+      DEFAULT_CONCURRENCY
+    };
+  }
+});
+
+// apps/ignis-server/server/webdav/mirror.js
+var require_mirror = __commonJS({
+  "apps/ignis-server/server/webdav/mirror.js"(exports2, module2) {
+    var fs2 = require("fs");
+    var path2 = require("path");
+    var crypto = require("crypto");
+    var SNAPSHOT_VERSION = 1;
+    var SNAPSHOT_FILE = "tree.json";
+    var MAX_BODY_BYTES = 16 * 1024 * 1024;
+    var PERSIST_DELAY_MS = 2e3;
+    function strongEtag(etag) {
+      return typeof etag === "string" && /^"[^"]*"$/.test(etag) ? etag : "";
+    }
+    function validatorOf(meta) {
+      if (!meta || meta.type !== "file")
+        return null;
+      if (meta.etag)
+        return "e" + meta.etag + ":" + meta.size;
+      return meta.mtime ? "s" + meta.size + ":" + meta.mtime : null;
+    }
+    function sameMeta(a, b) {
+      return a.type === b.type && a.size === b.size && a.mtime === b.mtime && a.ctime === b.ctime && (a.etag || "") === (b.etag || "");
+    }
+    function isInSubtree(rel, root) {
+      return root === "" || rel === root || rel.startsWith(root + "/");
+    }
+    function writeAtomic(file, data) {
+      const tmp = path2.join(path2.dirname(file), "." + path2.basename(file) + "." + process.pid + "." + crypto.randomBytes(4).toString("hex") + ".tmp");
+      return fs2.promises.writeFile(tmp, data, { mode: 384 }).then(() => fs2.promises.rename(tmp, file)).catch((e) => fs2.promises.unlink(tmp).catch(() => {
+      }).then(() => {
+        throw e;
+      }));
+    }
+    var WebdavMirror = class {
+      constructor(dir) {
+        this.dir = dir;
+        this.blobDir = path2.join(dir, "blobs");
+        this.meta = /* @__PURE__ */ new Map();
+        this.rootMtime = 0;
+        this.snapshotLoaded = false;
+        this._persistTimer = null;
+        this._persisting = Promise.resolve();
+        this._dirty = false;
+        try {
+          fs2.mkdirSync(this.blobDir, { recursive: true, mode: 448 });
+        } catch (e) {
+          console.warn("[webdav-mirror] cannot create cache dir:", e.message);
+        }
+        this._load();
+      }
+      _load() {
+        let parsed;
+        try {
+          parsed = JSON.parse(fs2.readFileSync(path2.join(this.dir, SNAPSHOT_FILE), "utf8"));
+        } catch {
+          return;
+        }
+        if (!parsed || parsed.version !== SNAPSHOT_VERSION || !parsed.tree || typeof parsed.tree !== "object")
+          return;
+        const etags = parsed.etags || {};
+        const dirMtimes = parsed.dirMtimes || {};
+        for (const [rel, node] of Object.entries(parsed.tree)) {
+          if (!node || node.type !== "file" && node.type !== "directory")
+            continue;
+          this.meta.set(rel, node.type === "directory" ? { type: "directory", size: 0, mtime: Number(dirMtimes[rel]) || 0, ctime: 0, etag: "" } : {
+            type: "file",
+            size: Number(node.size) || 0,
+            mtime: Number(node.mtime) || 0,
+            ctime: Number(node.ctime) || Number(node.mtime) || 0,
+            etag: strongEtag(etags[rel])
+          });
+        }
+        this.rootMtime = Number(dirMtimes[""]) || 0;
+        this.snapshotLoaded = true;
+      }
+      hasSnapshot() {
+        return this.snapshotLoaded;
+      }
+      // Same shape listTree returns, built from the persisted metadata.
+      snapshotListing() {
+        const tree = {};
+        const dirMtimes = { "": this.rootMtime };
+        const etags = {};
+        for (const [rel, m] of this.meta) {
+          if (m.type === "directory") {
+            tree[rel] = { type: "directory" };
+            dirMtimes[rel] = m.mtime;
+          } else {
+            tree[rel] = { type: "file", size: m.size, mtime: m.mtime, ctime: m.ctime };
+            if (m.etag)
+              etags[rel] = m.etag;
+          }
+        }
+        return { tree, dirMtimes, etags, stats: { mode: "snapshot" } };
+      }
+      get(rel) {
+        return this.meta.get(rel) || null;
+      }
+      validator(rel) {
+        return validatorOf(this.meta.get(rel));
+      }
+      // A complete crawl is authoritative: it replaces all metadata.
+      replaceFromListing(listed) {
+        const next = /* @__PURE__ */ new Map();
+        const etags = listed.etags || {};
+        const dirMtimes = listed.dirMtimes || {};
+        for (const [rel, node] of Object.entries(listed.tree || {})) {
+          next.set(rel, node.type === "directory" ? { type: "directory", size: 0, mtime: Number(dirMtimes[rel]) || 0, ctime: 0, etag: "" } : {
+            type: "file",
+            size: node.size || 0,
+            mtime: node.mtime || 0,
+            ctime: node.ctime || node.mtime || 0,
+            etag: strongEtag(etags[rel])
+          });
+        }
+        let changed = next.size !== this.meta.size || (Number(dirMtimes[""]) || 0) !== this.rootMtime;
+        if (!changed) {
+          for (const [rel, m] of next) {
+            const old = this.meta.get(rel);
+            if (!old || !sameMeta(old, m)) {
+              changed = true;
+              break;
+            }
+          }
+        }
+        this.meta = next;
+        this.rootMtime = Number(dirMtimes[""]) || 0;
+        if (changed || !this.snapshotLoaded) {
+          this.snapshotLoaded = true;
+          this._schedulePersist(true);
+        }
+        return changed;
+      }
+      setFile(rel, info) {
+        this.meta.set(rel, {
+          type: "file",
+          size: info.size || 0,
+          mtime: info.mtime || 0,
+          ctime: info.ctime || info.mtime || 0,
+          etag: strongEtag(info.etag)
+        });
+        this._schedulePersist(false);
+      }
+      setDirectory(rel, mtime) {
+        if (rel === "")
+          return;
+        this.meta.set(rel, { type: "directory", size: 0, mtime: mtime || 0, ctime: 0, etag: "" });
+        this._schedulePersist(false);
+      }
+      deleteSubtree(rel) {
+        let removed = false;
+        for (const key of Array.from(this.meta.keys())) {
+          if (isInSubtree(key, rel)) {
+            this.meta.delete(key);
+            removed = true;
+          }
+        }
+        if (removed)
+          this._schedulePersist(false);
+      }
+      _blobPath(rel, validator) {
+        const name = crypto.createHash("sha256").update(rel + "\0" + validator).digest("hex").slice(0, 40);
+        return path2.join(this.blobDir, name);
+      }
+      // Returns the cached body only when it matches the current validator.
+      async readBody(rel) {
+        const m = this.meta.get(rel);
+        const v = validatorOf(m);
+        if (!v)
+          return null;
+        let body;
+        try {
+          body = await fs2.promises.readFile(this._blobPath(rel, v));
+        } catch {
+          return null;
+        }
+        return body.length === m.size ? body : null;
+      }
+      // Stores a body under the validator it was fetched/written with.
+      async writeBody(rel, body) {
+        const m = this.meta.get(rel);
+        const v = validatorOf(m);
+        if (!v || !Buffer.isBuffer(body) || body.length !== m.size || body.length > MAX_BODY_BYTES)
+          return;
+        try {
+          await writeAtomic(this._blobPath(rel, v), body);
+        } catch (e) {
+          console.warn("[webdav-mirror] cannot store body:", e.message);
+        }
+      }
+      _schedulePersist(prune) {
+        this._dirty = true;
+        this._pruneWanted = this._pruneWanted || prune;
+        if (this._persistTimer)
+          return;
+        this._persistTimer = setTimeout(() => {
+          this._persistTimer = null;
+          this.flush().catch(() => {
+          });
+        }, PERSIST_DELAY_MS);
+        if (typeof this._persistTimer.unref === "function")
+          this._persistTimer.unref();
+      }
+      flush() {
+        if (this._persistTimer) {
+          clearTimeout(this._persistTimer);
+          this._persistTimer = null;
+        }
+        this._persisting = this._persisting.then(async () => {
+          if (!this._dirty)
+            return;
+          this._dirty = false;
+          const prune = this._pruneWanted;
+          this._pruneWanted = false;
+          const listing = this.snapshotListing();
+          try {
+            await writeAtomic(path2.join(this.dir, SNAPSHOT_FILE), JSON.stringify({
+              version: SNAPSHOT_VERSION,
+              savedAt: Date.now(),
+              tree: listing.tree,
+              dirMtimes: listing.dirMtimes,
+              etags: listing.etags
+            }));
+          } catch (e) {
+            this._dirty = true;
+            console.warn("[webdav-mirror] cannot persist snapshot:", e.message);
+            return;
+          }
+          if (prune)
+            await this._prune();
+        });
+        return this._persisting;
+      }
+      // Drops bodies no longer referenced by the current metadata.
+      async _prune() {
+        const keep = /* @__PURE__ */ new Set();
+        for (const [rel, m] of this.meta) {
+          const v = validatorOf(m);
+          if (v)
+            keep.add(path2.basename(this._blobPath(rel, v)));
+        }
+        let names;
+        try {
+          names = await fs2.promises.readdir(this.blobDir);
+        } catch {
+          return;
+        }
+        await Promise.all(names.filter((n) => !n.startsWith(".") && !keep.has(n)).map((n) => fs2.promises.unlink(path2.join(this.blobDir, n)).catch(() => {
+        })));
+      }
+    };
+    module2.exports = { WebdavMirror, validatorOf, strongEtag, MAX_BODY_BYTES };
+  }
+});
+
+// apps/ignis-server/server/webdav/backend.js
+var require_backend = __commonJS({
+  "apps/ignis-server/server/webdav/backend.js"(exports2, module2) {
+    var { URL: URL2 } = require("url");
+    var http = require("http");
+    var https = require("https");
+    var {
+      WebdavError,
+      listTree,
+      request,
+      agentFor,
+      authHeader,
+      parseDate,
+      parseMultistatus,
+      toRelPath,
+      normalizeBasePath,
+      PROPFIND_BODY
+    } = require_client();
+    var { WebdavMirror, strongEtag } = require_mirror();
+    var RECONCILE_WAIT_MS = 3e4;
+    var PROPSTAT_BODY = '<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getcontentlength/><d:getlastmodified/><d:creationdate/><d:getetag/></d:prop></d:propfind>';
+    var STATUS_TO_CODE = {
+      401: "EACCES",
+      403: "EACCES",
+      404: "ENOENT",
+      405: "ENOTSUP",
+      409: "ENOTEMPTY",
+      412: "EPRECONDITION",
+      423: "EBUSY",
+      507: "ENOSPC"
+    };
+    function mapError(status, what) {
+      const code = STATUS_TO_CODE[status] || "EIO";
+      const err = new Error(`WebDAV ${what} failed (HTTP ${status})`);
+      err.code = code;
+      err.status = status;
+      return err;
+    }
+    function statsOf(isDir, size, mtime, ctime) {
+      const mtimeMs = mtime || ctime || 0;
+      const birthMs = ctime || mtimeMs;
+      return {
+        size: isDir ? 0 : size,
+        mtimeMs,
+        ctimeMs: birthMs,
+        birthtimeMs: birthMs,
+        atimeMs: mtimeMs,
+        isFile: () => !isDir,
+        isDirectory: () => isDir,
+        isSymbolicLink: () => false,
+        isBlockDevice: () => false,
+        isCharacterDevice: () => false,
+        isFIFO: () => false,
+        isSocket: () => false,
+        isFileSync() {
+          return this.isFile();
+        },
+        isDirectorySync() {
+          return this.isDirectory();
+        },
+        mtime: new Date(mtimeMs),
+        ctime: new Date(birthMs),
+        birthtime: new Date(birthMs),
+        atime: new Date(mtimeMs)
+      };
+    }
+    var WebdavBackend = class {
+      constructor(vaultUrl, options = {}) {
+        const url = new URL2(vaultUrl);
+        if (url.protocol !== "http:" && url.protocol !== "https:") {
+          throw new WebdavError("WebDAV URL must use http or https");
+        }
+        this.vaultUrl = vaultUrl;
+        this.origin = url.protocol + "//" + url.host;
+        this.basePath = normalizeBasePath(vaultUrl);
+        this.username = options.username || "";
+        this.password = options.password || "";
+        this.insecure = Boolean(options.insecure);
+        this.timeout = options.timeout || 2e4;
+        this._auth = authHeader(this.username, this.password);
+        this._readFiles = /* @__PURE__ */ new Map();
+        this._adopted = /* @__PURE__ */ new WeakSet();
+        this.mirror = null;
+        if (options.cacheDir) {
+          try {
+            this.mirror = new WebdavMirror(options.cacheDir);
+          } catch (e) {
+            console.warn("[webdav] local mirror disabled:", e.message);
+          }
+        }
+        this._bootValidators = null;
+        this.reconciled = !(this.mirror && this.mirror.hasSnapshot());
+        if (!this.reconciled) {
+          this._bootValidators = /* @__PURE__ */ new Map();
+          for (const rel of this.mirror.meta.keys()) {
+            this._bootValidators.set(rel, this.mirror.validator(rel));
+          }
+        }
+        this._reconcileWaiters = [];
+      }
+      // Resolves once a live crawl has replaced snapshot metadata (or after a cap,
+      // so an unreachable server cannot hang writes forever; they then fail on
+      // their own network request).
+      whenReconciled() {
+        if (this.reconciled)
+          return Promise.resolve(true);
+        return new Promise((resolve) => {
+          const timer = setTimeout(() => {
+            const i = this._reconcileWaiters.indexOf(done);
+            if (i >= 0)
+              this._reconcileWaiters.splice(i, 1);
+            resolve(false);
+          }, RECONCILE_WAIT_MS);
+          if (typeof timer.unref === "function")
+            timer.unref();
+          const done = () => {
+            clearTimeout(timer);
+            resolve(true);
+          };
+          this._reconcileWaiters.push(done);
+        });
+      }
+      // True while bootstrap may still serve the persisted listing.
+      canServeSnapshot() {
+        return Boolean(this.mirror && this.mirror.hasSnapshot() && !this.reconciled);
+      }
+      snapshotListing() {
+        return this.mirror.snapshotListing();
+      }
+      _adoptListing(listed) {
+        if (!this.mirror || !listed || this._adopted.has(listed) || listed.stats?.truncated)
+          return;
+        this._adopted.add(listed);
+        this.mirror.replaceFromListing(listed);
+        if (!this.reconciled) {
+          this.reconciled = true;
+          for (const done of this._reconcileWaiters.splice(0))
+            done();
+        }
+      }
+      // Mutations requested before reconciliation wait for it. A file that another
+      // device changed since the snapshot is reported so the caller keeps both.
+      async _gate(rel) {
+        if (this.reconciled)
+          return { conflict: false };
+        await this.whenReconciled();
+        if (!this._bootValidators || rel === void 0 || !this.mirror)
+          return { conflict: false };
+        const before = this._bootValidators.get(rel);
+        const now = this.mirror.validator(rel);
+        return { conflict: Boolean(before && now && before !== now) };
+      }
+      _conflictPath(rel) {
+        const slash = rel.lastIndexOf("/");
+        const dir = slash >= 0 ? rel.slice(0, slash + 1) : "";
+        const name = rel.slice(slash + 1);
+        const dot = name.lastIndexOf(".");
+        const base = dot > 0 ? name.slice(0, dot) : name;
+        const ext = dot > 0 ? name.slice(dot) : "";
+        const d = /* @__PURE__ */ new Date();
+        const pad = (n) => String(n).padStart(2, "0");
+        const stamp = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
+        return `${dir}${base} (\u51B2\u7A81\u526F\u672C ${stamp})${ext}`;
+      }
+      // Records what the server now holds after a successful PUT, so the next
+      // stat/read is served locally. Falls back to invalidation.
+      async _recordWrite(rel, body, res) {
+        if (!this.mirror)
+          return;
+        let etag = strongEtag(res && res.headers && res.headers.etag);
+        let mtime = 0;
+        try {
+          const entries = await this.propfind(rel, 0);
+          const target = entries.find((e) => toRelPath(e.href, this.basePath) === rel);
+          if (target && !target.isDir && target.size === body.length) {
+            etag = strongEtag(target.etag) || etag;
+            mtime = target.mtime || 0;
+          }
+        } catch {
+        }
+        if (!mtime && !etag) {
+          this.mirror.deleteSubtree(rel);
+          return;
+        }
+        this.mirror.setFile(rel, { size: body.length, mtime, ctime: mtime, etag });
+        await this.mirror.writeBody(rel, body);
+      }
+      // Vault-relative path -> absolute URL. Each segment is percent-encoded so
+      // Chinese note names and spaces survive the round trip.
+      urlFor(rel) {
+        const clean = String(rel || "").replace(/^\/+/, "").replace(/\/+$/, "");
+        if (clean === "") {
+          return this.origin + this.basePath;
+        }
+        const encoded = clean.split("/").map((part) => encodeURIComponent(part)).join("/");
+        return this.origin + this.basePath + encoded;
+      }
+      headers(extra = {}) {
+        const out = { "User-Agent": "Vitreus-WebDAV/1.4.2" };
+        if (this._auth) {
+          out.Authorization = this._auth;
+        }
+        return Object.assign(out, extra);
+      }
+      async propfind(rel, depth) {
+        const res = await request("PROPFIND", this.urlFor(rel), {
+          headers: this.headers({
+            Depth: String(depth),
+            "Content-Type": "application/xml; charset=utf-8"
+          }),
+          body: rel === "" && depth === 1 ? PROPFIND_BODY : PROPSTAT_BODY,
+          timeout: this.timeout,
+          insecure: this.insecure
+        });
+        if (res.status === 401 || res.status === 403) {
+          throw mapError(res.status, "PROPFIND");
+        }
+        if (res.status === 404) {
+          throw mapError(404, "PROPFIND");
+        }
+        if (res.status !== 207) {
+          throw mapError(res.status, "PROPFIND");
+        }
+        return parseMultistatus(res.body.toString("utf8"));
+      }
+      async stat(rel) {
+        const self2 = rel.replace(/^\/+|\/+$/g, "");
+        const cached = this.mirror && this.mirror.get(self2);
+        if (cached) {
+          return statsOf(cached.type === "directory", cached.size, cached.mtime, cached.ctime);
+        }
+        if (self2 === "" && this.mirror && this.mirror.hasSnapshot()) {
+          return statsOf(true, 0, this.mirror.rootMtime, 0);
+        }
+        const entries = await this.propfind(self2, 0);
+        const target = entries.find((e) => {
+          const found = toRelPath(e.href, this.basePath);
+          return found === self2;
+        });
+        if (!target) {
+          throw mapError(404, "stat");
+        }
+        return statsOf(target.isDir, target.size, target.mtime, target.ctime);
+      }
+      // Mirrors fs.readdir(..., { withFileTypes: true }) closely enough for the
+      // routes, which only call name/isDirectory/isFile on each entry.
+      async readdir(rel) {
+        const self2 = rel.replace(/^\/+|\/+$/g, "");
+        const entries = await this.propfind(self2, 1);
+        const out = [];
+        for (const entry of entries) {
+          const child = toRelPath(entry.href, this.basePath);
+          if (child === null || child === self2) {
+            continue;
+          }
+          const parent = child.includes("/") ? child.slice(0, child.lastIndexOf("/")) : "";
+          if (parent !== self2) {
+            continue;
+          }
+          const name = child.slice(child.lastIndexOf("/") + 1);
+          const isDir = entry.isDir;
+          out.push({
+            name,
+            isDirectory: () => isDir,
+            isFile: () => !isDir,
+            isSymbolicLink: () => false
+          });
+        }
+        return out;
+      }
+      // Detach reads before changing a resource or collection. Existing callers may
+      // finish their GET, but later readers must start a fresh one.
+      detachReads(...rels) {
+        for (const rel of rels) {
+          const target = this.urlFor(rel);
+          const prefix = target.endsWith("/") ? target : target + "/";
+          for (const key of this._readFiles.keys()) {
+            if (key === target || key.startsWith(prefix))
+              this._readFiles.delete(key);
+          }
+        }
+      }
+      async readFile(rel, encoding) {
+        const target = this.urlFor(rel);
+        const key = String(rel || "").replace(/^\/+|\/+$/g, "");
+        if (this.mirror) {
+          const local = await this.mirror.readBody(key);
+          if (local)
+            return encoding === "utf8" || encoding === "utf-8" ? local.toString("utf8") : local;
+        }
+        let pending = this._readFiles.get(target);
+        if (!pending) {
+          pending = (async () => {
+            try {
+              const res = await request("GET", target, {
+                headers: this.headers(),
+                timeout: this.timeout,
+                insecure: this.insecure,
+                maxBytes: 256 * 1024 * 1024
+              });
+              if (res.status !== 200 && res.status !== 206) {
+                throw mapError(res.status, "readFile");
+              }
+              if (res.status === 200 && this.mirror && this._readFiles.get(target) === pending) {
+                await this._rememberRead(key, res);
+              }
+              return res.body;
+            } finally {
+              if (this._readFiles.get(target) === pending)
+                this._readFiles.delete(target);
+            }
+          })();
+          this._readFiles.set(target, pending);
+        }
+        const body = await pending;
+        if (encoding === "utf8" || encoding === "utf-8") {
+          return body.toString("utf8");
+        }
+        return Buffer.from(body);
+      }
+      // Keeps a fetched body when the response identifies the same version the
+      // metadata describes (or newer metadata can be derived from it).
+      async _rememberRead(rel, res) {
+        const known = this.mirror.get(rel);
+        const etag = strongEtag(res.headers.etag);
+        const size = res.body.length;
+        if (known && known.type === "file") {
+          if (etag && known.etag && etag !== known.etag) {
+            this.mirror.setFile(rel, { size, mtime: parseDate(res.headers["last-modified"]) || known.mtime, ctime: known.ctime, etag });
+          } else if (known.size !== size) {
+            return;
+          }
+        } else if (etag) {
+          this.mirror.setFile(rel, { size, mtime: parseDate(res.headers["last-modified"]), etag });
+        } else {
+          return;
+        }
+        await this.mirror.writeBody(rel, res.body);
+      }
+      // A single bounded GET binds the content to its HTTP entity tag. Weak or
+      // absent tags remain readable, but must never be used for guarded updates.
+      async readVersioned(rel, { maxBytes = 1024 * 1024 } = {}) {
+        const res = await request("GET", this.urlFor(rel), {
+          headers: this.headers(),
+          timeout: this.timeout,
+          insecure: this.insecure,
+          maxBytes
+        });
+        if (res.status !== 200)
+          throw mapError(res.status, "readVersioned");
+        return { content: res.body.toString("utf8"), etag: res.headers.etag || null };
+      }
+      async conditionalWrite(rel, data, { etag, create = false } = {}) {
+        if (!create && (typeof etag !== "string" || !/^"[\x21\x23-\x7e\x80-\xff]*"$/.test(etag))) {
+          throw Object.assign(new Error("A strong WebDAV ETag is required for safe writes"), { code: "UNSUPPORTED" });
+        }
+        await this._gate();
+        this.detachReads(rel);
+        const res = await request("PUT", this.urlFor(rel), {
+          headers: this.headers({
+            "Content-Type": "text/markdown; charset=utf-8",
+            ...create ? { "If-None-Match": "*" } : { "If-Match": etag }
+          }),
+          body: Buffer.from(data, "utf8"),
+          timeout: this.timeout,
+          insecure: this.insecure
+        });
+        if (![200, 201, 204].includes(res.status))
+          throw mapError(res.status, "conditionalWrite");
+        if (this.mirror)
+          this.mirror.deleteSubtree(String(rel).replace(/^\/+|\/+$/g, ""));
+      }
+      async access(rel) {
+        await this.stat(rel);
+      }
+      // Returns { status, headers, stream } so callers can pipe straight to the
+      // response. This is the only path attachments should travel: it forwards
+      // Range, so a 500 MB PDF costs one ranged read instead of a full download.
+      openReadStream(rel, options = {}) {
+        const target = this.urlFor(rel);
+        const url = new URL2(target);
+        const transport = url.protocol === "https:" ? https : http;
+        const headers = this.headers();
+        if (options.range) {
+          headers.Range = options.range;
+        } else if (options.start !== void 0) {
+          const end = options.end !== void 0 ? options.end : "";
+          headers.Range = `bytes=${options.start}-${end}`;
+        }
+        if (options.ifRange) {
+          headers["If-Range"] = options.ifRange;
+        }
+        if (options.ifNoneMatch) {
+          headers["If-None-Match"] = options.ifNoneMatch;
+        }
+        return new Promise((resolve, reject) => {
+          const req = transport.request(
+            {
+              method: "GET",
+              hostname: url.hostname.replace(/^\[|\]$/g, ""),
+              port: url.port || void 0,
+              path: url.pathname + url.search,
+              headers,
+              agent: agentFor(url.protocol, this.insecure),
+              rejectUnauthorized: !this.insecure
+            },
+            (res) => resolve({ status: res.statusCode, headers: res.headers, stream: res })
+          );
+          req.setTimeout(this.timeout * 3, () => {
+            req.destroy(new WebdavError("WebDAV stream timed out"));
+          });
+          req.on("error", reject);
+          req.end();
+        });
+      }
+      // Whole-vault tree in a single PROPFIND. The per-directory walk that crawl.js
+      // performs for a local vault costs one request per file and per directory
+      // (1065 round-trips, 3.5s on a 1064-file vault); Depth: infinity returns the
+      // same data in one round-trip.
+      async listTree(options = {}) {
+        const listed = await listTree(this.origin + this.basePath, {
+          session: this,
+          username: this.username,
+          password: this.password,
+          insecure: this.insecure,
+          timeout: Math.max(this.timeout, 6e4),
+          isIgnored: options.isIgnored,
+          maxDirectories: options.maxDirectories
+        });
+        if (!options.isIgnored)
+          this._adoptListing(listed);
+        return listed;
+      }
+      // --- writes ---------------------------------------------------------------
+      // Implemented for parity with Node's fs, but NOT yet exercised against a real
+      // server. Treat as unverified until the write probe passes.
+      async writeFile(rel, data, encoding) {
+        const body = Buffer.isBuffer(data) ? data : Buffer.from(String(data), encoding === "binary" ? "binary" : "utf8");
+        const key = String(rel || "").replace(/^\/+|\/+$/g, "");
+        const { conflict } = await this._gate(key);
+        if (conflict) {
+          const copy = this._conflictPath(key);
+          console.warn("[webdav] remote change detected; saving local edit as", copy);
+          return this.writeFile(copy, body);
+        }
+        this.detachReads(rel);
+        this._invalidate(key);
+        const res = await request("PUT", this.urlFor(rel), {
+          headers: this.headers({ "Content-Type": "application/octet-stream" }),
+          body,
+          timeout: this.timeout,
+          insecure: this.insecure
+        });
+        if (res.status < 200 || res.status >= 300) {
+          if (this.mirror)
+            this.mirror.deleteSubtree(key);
+          throw mapError(res.status, "writeFile");
+        }
+        const record = this._recordWrite(key, body, res).catch(() => {
+        });
+        this._pendingRecords = (this._pendingRecords || /* @__PURE__ */ new Set()).add(record);
+        record.finally(() => this._pendingRecords.delete(record));
+      }
+      // Test helper and shutdown aid: wait for background write bookkeeping.
+      async settleRecords() {
+        await Promise.all(Array.from(this._pendingRecords || []));
+      }
+      // WebDAV has no append. Read-modify-write is the only option and it is not
+      // atomic; callers that care about durability must serialise through the
+      // existing coalescer.
+      async appendFile(rel, data, encoding) {
+        const key = String(rel || "").replace(/^\/+|\/+$/g, "");
+        if ((await this._gate(key)).conflict) {
+          const err = new Error("EBUSY: file changed on another device; refresh before appending");
+          err.code = "EBUSY";
+          throw err;
+        }
+        this.detachReads(rel);
+        let existing = Buffer.alloc(0);
+        try {
+          existing = await this.readFile(rel);
+        } catch (e) {
+          if (e.code !== "ENOENT") {
+            throw e;
+          }
+        }
+        const addition = Buffer.isBuffer(data) ? data : Buffer.from(String(data), encoding === "binary" ? "binary" : "utf8");
+        await this.writeFile(rel, Buffer.concat([existing, addition]));
+      }
+      async mkdir(rel) {
+        const known = this.mirror && this.mirror.get(String(rel || "").replace(/^\/+|\/+$/g, ""));
+        if (known && known.type === "directory") {
+          const err = new Error("EEXIST: directory exists");
+          err.code = "EEXIST";
+          throw err;
+        }
+        await this._gate();
+        this.detachReads(rel);
+        const res = await request("MKCOL", this.urlFor(rel), {
+          headers: this.headers(),
+          timeout: this.timeout,
+          insecure: this.insecure
+        });
+        if (res.status === 405) {
+          if (this.mirror)
+            this.mirror.setDirectory(String(rel || "").replace(/^\/+|\/+$/g, ""), Date.now());
+          const err = new Error("EEXIST: directory exists");
+          err.code = "EEXIST";
+          throw err;
+        }
+        if (res.status === 409) {
+          const err = new Error("ENOENT: parent directory missing");
+          err.code = "ENOENT";
+          throw err;
+        }
+        if (res.status < 200 || res.status >= 300) {
+          throw mapError(res.status, "mkdir");
+        }
+        if (this.mirror)
+          this.mirror.setDirectory(String(rel || "").replace(/^\/+|\/+$/g, ""), Date.now());
+      }
+      // Drops mirror metadata for a changed path; the next stat asks the server
+      // and the next poll restores an authoritative entry.
+      _invalidate(...rels) {
+        if (!this.mirror)
+          return;
+        for (const rel of rels)
+          this.mirror.deleteSubtree(String(rel || "").replace(/^\/+|\/+$/g, ""));
+      }
+      async rename(fromRel, toRel_) {
+        await this._gate();
+        this.detachReads(fromRel, toRel_);
+        this._invalidate(fromRel, toRel_);
+        const res = await request("MOVE", this.urlFor(fromRel), {
+          headers: this.headers({
+            Destination: this.urlFor(toRel_),
+            Overwrite: "T"
+          }),
+          timeout: this.timeout,
+          insecure: this.insecure
+        });
+        if (res.status === 412) {
+          const err = new Error("EEXIST: destination exists");
+          err.code = "EEXIST";
+          throw err;
+        }
+        if (res.status < 200 || res.status >= 300) {
+          throw mapError(res.status, "rename");
+        }
+      }
+      async copyFile(fromRel, toRel_) {
+        await this._gate();
+        this.detachReads(toRel_);
+        this._invalidate(toRel_);
+        const res = await request("COPY", this.urlFor(fromRel), {
+          headers: this.headers({
+            Destination: this.urlFor(toRel_),
+            Overwrite: "T",
+            Depth: "0"
+          }),
+          timeout: this.timeout,
+          insecure: this.insecure
+        });
+        if (res.status >= 200 && res.status < 300) {
+          return;
+        }
+        if (res.status === 500 || res.status === 405 || res.status === 501) {
+          const body = await this.readFile(fromRel);
+          await this.writeFile(toRel_, body);
+          return;
+        }
+        throw mapError(res.status, "copyFile");
+      }
+      async unlink(rel) {
+        await this._gate();
+        this.detachReads(rel);
+        this._invalidate(rel);
+        const res = await request("DELETE", this.urlFor(rel), {
+          headers: this.headers(),
+          timeout: this.timeout,
+          insecure: this.insecure
+        });
+        if (res.status === 404) {
+          throw mapError(404, "unlink");
+        }
+        if (res.status === 207 || res.status < 200 || res.status >= 300) {
+          throw mapError(res.status, "unlink");
+        }
+      }
+      async rmdir(rel) {
+        this.detachReads(rel);
+        const children = await this.readdir(rel);
+        if (children.length > 0) {
+          const err = new Error("ENOTEMPTY: directory not empty");
+          err.code = "ENOTEMPTY";
+          throw err;
+        }
+        await this.unlink(rel);
+      }
+      async rm(rel, options = {}) {
+        this.detachReads(rel);
+        if (options.recursive) {
+          await this.unlink(rel);
+          return;
+        }
+        const stats = await this.stat(rel).catch(() => null);
+        if (stats && stats.isDirectory()) {
+          const children = await this.readdir(rel);
+          if (children.length > 0) {
+            const err = new Error("ENOTEMPTY: directory not empty");
+            err.code = "ENOTEMPTY";
+            throw err;
+          }
+        }
+        await this.unlink(rel);
+      }
+      async utimes(rel, atime, mtime) {
+        await this._gate();
+        this.detachReads(rel);
+        const stamp = new Date(mtime instanceof Date ? mtime : mtime * 1e3).toUTCString();
+        const body = '<?xml version="1.0" encoding="utf-8"?><d:propertyupdate xmlns:d="DAV:"><d:set><d:prop><d:getlastmodified>' + stamp + "</d:getlastmodified></d:prop></d:set></d:propertyupdate>";
+        const res = await request("PROPPATCH", this.urlFor(rel), {
+          headers: this.headers({ "Content-Type": "application/xml; charset=utf-8" }),
+          body,
+          timeout: this.timeout,
+          insecure: this.insecure
+        });
+        return res.status;
+      }
+    };
+    module2.exports = { WebdavBackend, mapError };
+  }
+});
+
+// apps/ignis-server/server/webdav/registry.js
+var require_registry = __commonJS({
+  "apps/ignis-server/server/webdav/registry.js"(exports2, module2) {
+    var path2 = require("path");
+    var fs2 = require("fs");
+    var crypto = require("crypto");
+    var { WebdavBackend } = require_backend();
+    var CONFIG_NAME = "remote-vaults.json";
+    var byVaultDir = /* @__PURE__ */ new Map();
+    var byVaultId = /* @__PURE__ */ new Map();
+    var loadError = null;
+    var unmountedDirs = /* @__PURE__ */ new Set();
+    function readConfig(dataRoot) {
+      const file = path2.join(dataRoot, CONFIG_NAME);
+      let raw;
+      if (Object.prototype.hasOwnProperty.call(process.env, "VITREUS_WEBDAV_RUNTIME")) {
+        raw = process.env.VITREUS_WEBDAV_RUNTIME;
+        delete process.env.VITREUS_WEBDAV_RUNTIME;
+      } else {
+        try {
+          raw = fs2.readFileSync(file, "utf8");
+        } catch (e) {
+          if (e.code === "ENOENT") {
+            return [];
+          }
+          throw e;
+        }
+      }
+      let parsed;
+      try {
+        parsed = JSON.parse(raw);
+      } catch {
+        throw new Error("invalid WebDAV configuration JSON");
+      }
+      const list2 = Array.isArray(parsed) ? parsed : parsed?.vaults;
+      if (!Array.isArray(list2)) {
+        throw new Error(CONFIG_NAME + ": expected a 'vaults' array");
+      }
+      return list2;
+    }
+    function load({ vaultRoot, dataRoot }) {
+      byVaultDir = /* @__PURE__ */ new Map();
+      byVaultId = /* @__PURE__ */ new Map();
+      loadError = null;
+      unmountedDirs.clear();
+      let list2;
+      try {
+        list2 = readConfig(dataRoot);
+      } catch (e) {
+        loadError = e.message;
+        console.error("[webdav] Failed to read " + CONFIG_NAME + ":", e.message);
+        return;
+      }
+      for (const spec of list2) {
+        if (!spec || !spec.id || !spec.url) {
+          console.warn("[webdav] Skipping remote vault entry without id/url");
+          continue;
+        }
+        if (typeof spec.id !== "string" || spec.id.trim() !== spec.id || !spec.id || spec.id.startsWith(".") || /[\/\\\x00-\x1f\x7f]/.test(spec.id)) {
+          console.warn("[webdav] Skipping remote vault with unusable id:", spec.id);
+          continue;
+        }
+        const localDir = path2.join(vaultRoot, spec.id);
+        try {
+          fs2.lstatSync(localDir);
+          console.error("[webdav] Local entry conflicts with remote vault:", spec.id);
+          continue;
+        } catch (e) {
+          if (e.code !== "ENOENT") {
+            console.error("[webdav] Cannot check local vault:", spec.id, e.message);
+            continue;
+          }
+        }
+        if (byVaultId.has(spec.id)) {
+          console.error("[webdav] Duplicate remote vault id:", spec.id);
+          continue;
+        }
+        const mountRoot = path2.resolve(vaultRoot, ".ignis-remote-vaults");
+        const dir = path2.join(mountRoot, spec.id);
+        let backend;
+        try {
+          const mirrorKey = crypto.createHash("sha256").update(JSON.stringify([spec.id, String(spec.url), spec.username || ""])).digest("hex").slice(0, 32);
+          backend = new WebdavBackend(spec.url, {
+            username: spec.username || "",
+            password: spec.password || "",
+            insecure: Boolean(spec.insecure),
+            cacheDir: dataRoot ? path2.join(dataRoot, "webdav-mirror", mirrorKey) : void 0
+          });
+        } catch (e) {
+          console.error("[webdav] Invalid URL for vault", spec.id, e.message);
+          continue;
+        }
+        try {
+          fs2.mkdirSync(mountRoot, { recursive: true });
+          if (!fs2.lstatSync(mountRoot).isDirectory()) {
+            throw new Error("remote mount root must be a directory, not a symlink");
+          }
+          fs2.mkdirSync(dir, { recursive: true });
+          if (!fs2.lstatSync(dir).isDirectory()) {
+            throw new Error("remote mount point must be a directory, not a symlink");
+          }
+        } catch (e) {
+          console.error("[webdav] Cannot create mount point for", spec.id, e.message);
+          continue;
+        }
+        byVaultDir.set(dir, { vaultId: spec.id, backend });
+        byVaultId.set(spec.id, { dir, backend });
+        console.log(
+          "[webdav] Mounted remote vault",
+          spec.id,
+          "->",
+          backend.origin + backend.basePath
+        );
+      }
+    }
+    function backendForPath(absPath) {
+      const resolved = path2.resolve(absPath);
+      for (const dir of unmountedDirs) {
+        if (resolved === dir || resolved.startsWith(dir + path2.sep)) {
+          throw Object.assign(new Error("WebDAV vault is disabled"), { code: "ENOENT" });
+        }
+      }
+      if (byVaultDir.size === 0) {
+        return null;
+      }
+      const target = path2.resolve(absPath);
+      let best = null;
+      for (const [dir, entry] of byVaultDir) {
+        if (target === dir || target.startsWith(dir + path2.sep)) {
+          if (best === null || dir.length > best.dir.length) {
+            best = { dir, entry };
+          }
+        }
+      }
+      if (best === null) {
+        return null;
+      }
+      const rel = path2.relative(best.dir, target).split(path2.sep).join("/");
+      return { backend: best.entry.backend, vaultId: best.entry.vaultId, rel };
+    }
+    function backendForVaultId(vaultId) {
+      const entry = byVaultId.get(vaultId);
+      return entry ? entry.backend : null;
+    }
+    function unmount(vaultId) {
+      const entry = byVaultId.get(vaultId);
+      if (entry) {
+        unmountedDirs.add(entry.dir);
+        byVaultDir.delete(entry.dir);
+        byVaultId.delete(vaultId);
+      }
+    }
+    function isRemoteVault(vaultId) {
+      return byVaultId.has(vaultId);
+    }
+    function list() {
+      return Array.from(byVaultId.entries()).map(([vaultId, entry]) => ({
+        vaultId,
+        dir: entry.dir,
+        url: entry.backend.origin + entry.backend.basePath
+      }));
+    }
+    function error() {
+      return loadError;
+    }
+    module2.exports = {
+      load,
+      backendForPath,
+      backendForVaultId,
+      isRemoteVault,
+      unmount,
+      list,
+      error,
+      CONFIG_NAME
+    };
+  }
+});
+
 // apps/ignis-server/server/config.js
 var require_config = __commonJS({
   "apps/ignis-server/server/config.js"(exports2, module2) {
@@ -34584,6 +36257,12 @@ var require_config = __commonJS({
       fs2.mkdirSync(dataRoot, { recursive: true });
     } catch (e) {
       console.error("[config] Failed to create DATA_ROOT:", dataRoot, e.message);
+    }
+    var remoteRegistry = require_registry();
+    try {
+      remoteRegistry.load({ vaultRoot, dataRoot });
+    } catch (e) {
+      console.error("[config] Failed to mount remote vaults:", e.message);
     }
     function discoverVaults() {
       const vaults2 = /* @__PURE__ */ Object.create(null);
@@ -34611,6 +36290,14 @@ var require_config = __commonJS({
         }
       } catch (e) {
         console.error("[config] Failed to read VAULT_ROOT:", vaultRoot, e.message);
+      }
+      for (const remote of remoteRegistry.list()) {
+        if (Object.prototype.hasOwnProperty.call(vaults2, remote.vaultId)) {
+          remoteRegistry.unmount(remote.vaultId);
+          console.error("[config] Local vault conflicts with remote vault:", remote.vaultId);
+        } else {
+          vaults2[remote.vaultId] = remote.dir;
+        }
       }
       if (Object.keys(vaults2).length === 0 && process.env.AUTO_CREATE_DEFAULT === "true") {
         const defaultPath = path2.join(vaultRoot, "My Vault");
@@ -34818,6 +36505,12 @@ var require_settings = __commonJS({
 // apps/ignis-server/server/static/cache-headers.js
 var require_cache_headers = __commonJS({
   "apps/ignis-server/server/static/cache-headers.js"(exports2, module2) {
+    var fs2 = require("fs");
+    var { createHash } = require("crypto");
+    function contentVersionedSrc(src, version, assetPath) {
+      const digest = createHash("sha256").update(fs2.readFileSync(assetPath)).digest("hex");
+      return versionedSrc(src, `${version}-${digest}`);
+    }
     var IMMUTABLE = "public, max-age=31536000, immutable";
     var SHORT = "public, max-age=300";
     var ASSET_EXT = /\.(?:js|css|woff2?|ttf|otf|wasm|map)$/i;
@@ -34833,7 +36526,7 @@ var require_cache_headers = __commonJS({
       }
       return hasVersion ? IMMUTABLE : SHORT;
     }
-    module2.exports = { versionedSrc, cacheControlFor: cacheControlFor2 };
+    module2.exports = { versionedSrc, contentVersionedSrc, cacheControlFor: cacheControlFor2 };
   }
 });
 
@@ -40594,18 +42287,37 @@ var require_obsidian_terms = __commonJS({
       return !!node && node.type === "CallExpression" && memberName(node.callee) === method && isStringLiteral(node.arguments[0]) && node.arguments[0].value === firstArg;
     }
     function extractTermsFromRenderer(source) {
-      let terms = null;
+      const comparedOperands = [];
+      const stringDeclarations = /* @__PURE__ */ new Map();
       walk(parse(source), (node) => {
-        if (terms !== null || node.type !== "BinaryExpression" || !EQUALITY_OPERATORS.has(node.operator)) {
+        if (node.type === "VariableDeclarator" && node.id.type === "Identifier" && isStringLiteral(node.init)) {
+          const declaredValues = stringDeclarations.get(node.id.name) || [];
+          declaredValues.push(node.init.value);
+          stringDeclarations.set(node.id.name, declaredValues);
+        }
+        if (node.type !== "BinaryExpression" || !EQUALITY_OPERATORS.has(node.operator)) {
           return;
         }
-        if (isStringLiteral(node.left) && isCallOn(node.right, "sendSync", "terms")) {
-          terms = node.left.value;
-        } else if (isStringLiteral(node.right) && isCallOn(node.left, "sendSync", "terms")) {
-          terms = node.right.value;
+        if (isCallOn(node.right, "sendSync", "terms")) {
+          comparedOperands.push(node.left);
+        } else if (isCallOn(node.left, "sendSync", "terms")) {
+          comparedOperands.push(node.right);
         }
       });
-      return terms;
+      const comparedLiteral = comparedOperands.find(isStringLiteral);
+      if (comparedLiteral) {
+        return comparedLiteral.value;
+      }
+      for (const operand of comparedOperands) {
+        if (operand.type !== "Identifier") {
+          continue;
+        }
+        const declaredValues = stringDeclarations.get(operand.name) || [];
+        if (declaredValues.length === 1) {
+          return declaredValues[0];
+        }
+      }
+      return null;
     }
     function extractTermsFromMain(source) {
       const ast = parse(source);
@@ -40761,7 +42473,7 @@ var require_index_html = __commonJS({
     var path2 = require("path");
     var config2 = require_config();
     var { getVersion } = require_version();
-    var { versionedSrc } = require_cache_headers();
+    var { versionedSrc, contentVersionedSrc } = require_cache_headers();
     var { getObsidianTerms: getObsidianTerms2 } = require_obsidian_terms();
     var cachedHtml = null;
     function scriptJson(value) {
@@ -40785,8 +42497,18 @@ var require_index_html = __commonJS({
       const templatePath = path2.join(__dirname, "..", "assets", "index.html");
       let html = fs2.readFileSync(templatePath, "utf-8");
       html = html.replace("__OBSIDIAN_TERMS__", scriptJson(getObsidianTerms2()));
-      html = html.replace("__IGNIS_UI_SRC__", `ignis-ui.js?v=${version}`);
-      html = html.replace("__SHIM_LOADER_SRC__", `shim-loader.js?v=${version}`);
+      const repoRoot = path2.join(__dirname, "..", "..", "..");
+      const assetRoot = fs2.existsSync(path2.join(repoRoot, "packages", "shim", "dist", "shim-loader.js")) ? repoRoot : path2.join(repoRoot, "..");
+      html = html.replace("__IGNIS_UI_SRC__", contentVersionedSrc(
+        "ignis-ui.js",
+        version,
+        path2.join(assetRoot, "packages", "ui", "dist", "ignis-ui.js")
+      ));
+      html = html.replace("__SHIM_LOADER_SRC__", contentVersionedSrc(
+        "shim-loader.js",
+        version,
+        path2.join(assetRoot, "packages", "shim", "dist", "shim-loader.js")
+      ));
       html = html.replace(
         "__APP_CSS_SRC__",
         versionedSrc("app.css", obsidianVersion)
@@ -41404,6 +43126,204 @@ var require_ob_cli = __commonJS({
   }
 });
 
+// apps/ignis-server/server/webdav/vault-fs.js
+var require_vault_fs = __commonJS({
+  "apps/ignis-server/server/webdav/vault-fs.js"(exports2, module2) {
+    var realFs = require("fs");
+    var { backendForPath, backendForVaultId } = require_registry();
+    var ROUTED = [
+      "stat",
+      "lstat",
+      "readFile",
+      "writeFile",
+      "appendFile",
+      "mkdir",
+      "rmdir",
+      "rm",
+      "unlink",
+      "rename",
+      "copyFile",
+      "utimes",
+      "access",
+      "readdir"
+    ];
+    function encodingOf(options) {
+      if (typeof options === "string") {
+        return options;
+      }
+      if (options && typeof options === "object") {
+        return options.encoding || null;
+      }
+      return null;
+    }
+    async function mkdirRecursive(backend, rel, created) {
+      if (rel === "") {
+        return;
+      }
+      const segments = rel.split("/");
+      let prefix = "";
+      for (const segment of segments) {
+        prefix = prefix === "" ? segment : prefix + "/" + segment;
+        created.push(prefix);
+      }
+      let walked = "";
+      for (const target of created) {
+        walked = target;
+        try {
+          await backend.mkdir(walked);
+        } catch (e) {
+          if (e.code === "EEXIST") {
+            continue;
+          }
+          throw e;
+        }
+      }
+      return walked;
+    }
+    async function runRemote(backend, rel, name, args) {
+      switch (name) {
+        case "stat":
+        case "lstat":
+          return backend.stat(rel);
+        case "readFile":
+          return backend.readFile(rel, encodingOf(args[0]));
+        case "writeFile":
+          return backend.writeFile(rel, args[0], encodingOf(args[1]));
+        case "appendFile":
+          return backend.appendFile(rel, args[0], encodingOf(args[1]));
+        case "mkdir": {
+          const options = args[0];
+          if (options && typeof options === "object" && options.recursive) {
+            const created = [];
+            try {
+              await mkdirRecursive(backend, rel, created);
+            } catch (e) {
+              if (e.code === "EEXIST" && !options.recursive) {
+                throw e;
+              }
+              throw e;
+            }
+            return void 0;
+          }
+          await backend.mkdir(rel);
+          return void 0;
+        }
+        case "readdir": {
+          const list = await backend.readdir(rel);
+          const wantTypes = Boolean(
+            args[0] && typeof args[0] === "object" && args[0].withFileTypes
+          );
+          return wantTypes ? list : list.map((entry) => entry.name);
+        }
+        case "rmdir":
+          return backend.rmdir(rel);
+        case "rm": {
+          const options = args[0] && typeof args[0] === "object" ? args[0] : {};
+          return backend.rm(rel, options);
+        }
+        case "unlink":
+          return backend.unlink(rel);
+        case "rename": {
+          const target = args[0];
+          const mapped = backendForPath(target);
+          if (!mapped || mapped.backend !== backend) {
+            const err = new Error(
+              "EXDEV: cannot move between the remote vault and another location"
+            );
+            err.code = "EXDEV";
+            throw err;
+          }
+          return backend.rename(rel, mapped.rel);
+        }
+        case "copyFile": {
+          const target = args[0];
+          const mapped = backendForPath(target);
+          if (!mapped || mapped.backend !== backend) {
+            const err = new Error(
+              "EXDEV: cannot copy between the remote vault and another location"
+            );
+            err.code = "EXDEV";
+            throw err;
+          }
+          return backend.copyFile(rel, mapped.rel);
+        }
+        case "utimes":
+          return backend.utimes(rel, args[0], args[1]);
+        case "access":
+          return backend.access(rel);
+        default: {
+          const err = new Error("ENOTSUP: " + name + " is not routed for remote vaults");
+          err.code = "ENOTSUP";
+          throw err;
+        }
+      }
+    }
+    var promises = Object.create(realFs.promises);
+    for (const name of ROUTED) {
+      promises[name] = async function routed(pathOrFd, ...args) {
+        if (typeof pathOrFd !== "string") {
+          return realFs.promises[name](pathOrFd, ...args);
+        }
+        if (name === "rename" || name === "copyFile")
+          backendForPath(args[0]);
+        const mapped = backendForPath(pathOrFd);
+        if (!mapped) {
+          return realFs.promises[name](pathOrFd, ...args);
+        }
+        return runRemote(mapped.backend, mapped.rel, name, args);
+      };
+    }
+    function createReadStream(target, options = {}) {
+      const mapped = backendForPath(target);
+      if (!mapped) {
+        return realFs.createReadStream(target, options);
+      }
+      const { PassThrough } = require("stream");
+      const out = new PassThrough();
+      mapped.backend.openReadStream(mapped.rel, {
+        start: options.start,
+        end: options.end
+      }).then(({ status, stream }) => {
+        const acceptable = status === 200 || status === 206;
+        if (!acceptable) {
+          out.destroy(
+            Object.assign(new Error("WebDAV stream failed (HTTP " + status + ")"), {
+              code: status === 404 ? "ENOENT" : "EIO"
+            })
+          );
+          stream.resume();
+          return;
+        }
+        stream.on("error", (e) => out.destroy(e));
+        stream.pipe(out);
+      }).catch((e) => out.destroy(e));
+      return out;
+    }
+    function createWriteStream(target, options = {}) {
+      const mapped = backendForPath(target);
+      if (!mapped) {
+        return realFs.createWriteStream(target, options);
+      }
+      const { PassThrough } = require("stream");
+      const sink = new PassThrough();
+      const chunks = [];
+      sink.on("data", (chunk) => chunks.push(chunk));
+      sink.on("finish", () => {
+        mapped.backend.writeFile(mapped.rel, Buffer.concat(chunks)).catch((e) => sink.destroy(e));
+      });
+      return sink;
+    }
+    module2.exports = Object.assign({}, realFs, {
+      promises,
+      createReadStream,
+      createWriteStream,
+      // Exposed for callers that need to ask directly.
+      isRemotePath: (p) => backendForPath(p) !== null,
+      backendForVaultId
+    });
+  }
+});
+
 // apps/ignis-server/server/cache/state.js
 var require_state = __commonJS({
   "apps/ignis-server/server/cache/state.js"(exports2, module2) {
@@ -41486,7 +43406,7 @@ var require_state = __commonJS({
 // apps/ignis-server/server/cache/tree-ops.js
 var require_tree_ops = __commonJS({
   "apps/ignis-server/server/cache/tree-ops.js"(exports2, module2) {
-    var fs2 = require("fs");
+    var fs2 = require_vault_fs();
     var fsp = fs2.promises;
     var { fromVaultRel, creationTime } = require_src2();
     function fileNode(s) {
@@ -42030,10 +43950,113 @@ var require_ignore_suggestions = __commonJS({
   }
 });
 
+// apps/ignis-server/server/cache/reconcile.js
+var require_reconcile = __commonJS({
+  "apps/ignis-server/server/cache/reconcile.js"(exports2, module2) {
+    var { watcher: watcher2 } = require_src2();
+    var config2 = require_config();
+    var bootstrapCache2 = require_cache();
+    var RECONCILE_INTERVAL_MS = 30 * 60 * 1e3;
+    var RECENT_CRAWL_MS = 60 * 1e3;
+    var RECONCILE_RELEASE_MS = 300 * 1e3;
+    var timers = /* @__PURE__ */ new Map();
+    var queuedVaults = /* @__PURE__ */ new Set();
+    var runningReconcile = null;
+    var reconcilingVault = null;
+    function runReconcile(vaultId) {
+      let timer = null;
+      const released = new Promise((resolve) => {
+        timer = setTimeout(() => {
+          console.warn(
+            `[tree-reconcile] vault=${vaultId} reconcile has not completed in ${Math.round(RECONCILE_RELEASE_MS / 1e3)}s, resuming schedule`
+          );
+          resolve();
+        }, RECONCILE_RELEASE_MS);
+        timer.unref?.();
+      });
+      const work = Promise.resolve().then(() => bootstrapCache2.reconcileVault(vaultId)).catch((e) => {
+        if (config2.getVaultPath(vaultId)) {
+          console.warn(`[tree-reconcile] vault=${vaultId} failed:`, e.message);
+        }
+      }).finally(() => clearTimeout(timer));
+      return Promise.race([work, released]);
+    }
+    function pump() {
+      if (runningReconcile || queuedVaults.size === 0) {
+        return;
+      }
+      const vaultId = queuedVaults.values().next().value;
+      queuedVaults.delete(vaultId);
+      reconcilingVault = vaultId;
+      runningReconcile = runReconcile(vaultId).then(() => {
+        runningReconcile = null;
+        reconcilingVault = null;
+        pump();
+      });
+    }
+    function scheduleReconcile(vaultId) {
+      if (queuedVaults.has(vaultId) || reconcilingVault === vaultId) {
+        return;
+      }
+      queuedVaults.add(vaultId);
+      pump();
+    }
+    function scheduleUnlessRecent(vaultId) {
+      if (Date.now() - bootstrapCache2.lastCrawlAt(vaultId) < RECENT_CRAWL_MS) {
+        return;
+      }
+      scheduleReconcile(vaultId);
+    }
+    function tick(vaultId) {
+      if (!watcher2.isWatching(vaultId)) {
+        cancelVault(vaultId);
+        return;
+      }
+      scheduleUnlessRecent(vaultId);
+    }
+    function startSchedule(vaultId) {
+      scheduleUnlessRecent(vaultId);
+      if (timers.has(vaultId)) {
+        return;
+      }
+      const timer = setInterval(() => tick(vaultId), RECONCILE_INTERVAL_MS);
+      timer.unref?.();
+      timers.set(vaultId, timer);
+    }
+    function cancelVault(vaultId) {
+      clearInterval(timers.get(vaultId));
+      timers.delete(vaultId);
+      queuedVaults.delete(vaultId);
+    }
+    function _reset() {
+      for (const timer of timers.values()) {
+        clearInterval(timer);
+      }
+      timers.clear();
+      queuedVaults.clear();
+      runningReconcile = null;
+      reconcilingVault = null;
+    }
+    async function _drain() {
+      while (runningReconcile || queuedVaults.size > 0) {
+        pump();
+        await runningReconcile;
+      }
+    }
+    module2.exports = {
+      startSchedule,
+      scheduleReconcile,
+      cancelVault,
+      _reset,
+      _drain
+    };
+  }
+});
+
 // apps/ignis-server/server/cache/crawl.js
 var require_crawl = __commonJS({
   "apps/ignis-server/server/cache/crawl.js"(exports2, module2) {
-    var fs2 = require("fs");
+    var fs2 = require_vault_fs();
     var fsp = fs2.promises;
     var path2 = require("path");
     var config2 = require_config();
@@ -42062,6 +44085,7 @@ var require_crawl = __commonJS({
       notifyStaleEntryServed
     } = require_state();
     var { fileNode } = require_tree_ops();
+    var remoteVaults2 = require_registry();
     var { getOrCompress, markCompressionStale } = require_compress();
     var {
       enqueue,
@@ -42118,8 +44142,65 @@ var require_crawl = __commonJS({
         );
       }
     }
+    var SNAPSHOT_WAIT_MS = 1500;
+    var liveHandoff = /* @__PURE__ */ new Map();
+    function delay(ms) {
+      return new Promise((resolve) => {
+        const t = setTimeout(resolve, ms);
+        if (typeof t.unref === "function")
+          t.unref();
+      });
+    }
+    async function listRemote(vaultId, backend) {
+      const handed = liveHandoff.get(vaultId);
+      liveHandoff.delete(vaultId);
+      if (handed && Date.now() - handed.at < 6e4) {
+        return handed.listed;
+      }
+      if (!backend.canServeSnapshot || !backend.canServeSnapshot()) {
+        return backend.listTree();
+      }
+      const live = backend.listTree();
+      const first = await Promise.race([live, delay(SNAPSHOT_WAIT_MS).then(() => null)]);
+      if (first) {
+        return first;
+      }
+      console.log(`[webdav] vault=${vaultId} booting from local snapshot; live crawl continues`);
+      live.then(async (listed) => {
+        liveHandoff.set(vaultId, { listed, at: Date.now() });
+        await getOrBuild(vaultId).catch(() => {
+        });
+        require_reconcile().scheduleReconcile(vaultId);
+      }).catch((e) => console.warn(`[webdav] vault=${vaultId} live crawl after snapshot boot failed:`, e.message));
+      return backend.snapshotListing();
+    }
+    async function crawlVaultTree(vaultId, vaultPath) {
+      const remote = remoteVaults2.backendForPath(vaultPath);
+      if (!remote || remote.rel !== "") {
+        return walkTree(vaultPath);
+      }
+      const listed = await listRemote(vaultId, remote.backend);
+      if (listed.stats?.truncated) {
+        throw new Error("WebDAV \u76EE\u5F55\u626B\u63CF\u88AB\u622A\u65AD\uFF0C\u65E0\u6CD5\u751F\u6210\u5B8C\u6574\u5FEB\u7167");
+      }
+      const tree = {};
+      const dirMtimes = {};
+      const ignored = (rel) => {
+        const segments = rel.split("/");
+        return segments.some((_2, i) => watcher2.isIgnoredPath(segments.slice(0, i + 1).join("/")));
+      };
+      for (const [rel, meta] of Object.entries(listed.tree)) {
+        if (!ignored(rel))
+          tree[rel] = meta;
+      }
+      for (const [rel, stamp] of Object.entries(listed.dirMtimes || {})) {
+        if (!rel || !ignored(rel))
+          dirMtimes[rel] = stamp;
+      }
+      return { tree, dirMtimes };
+    }
     async function crawlVault(vaultId, vaultPath) {
-      const result = await walkTree(vaultPath);
+      const result = await crawlVaultTree(vaultId, vaultPath);
       lastCrawls.set(vaultId, Date.now());
       logIgnoreSuggestions(vaultId, result.tree);
       return result;
@@ -42477,6 +44558,100 @@ var require_plugins = __commonJS({
       }
     });
     module2.exports = router;
+  }
+});
+
+// apps/ignis-server/server/service-vaults.js
+var require_service_vaults = __commonJS({
+  "apps/ignis-server/server/service-vaults.js"(exports2, module2) {
+    var fs2 = require("fs");
+    var path2 = require("path");
+    var crypto = require("crypto");
+    var remoteRegistry = require_registry();
+    function createServiceVaults2(config2) {
+      const file = path2.join(config2.dataRoot, "service-vaults.json");
+      let state = { activeVault: "", srvDefaultVault: "", aiDefaultVault: "" };
+      try {
+        if (fs2.statSync(file).size <= 65536) {
+          const saved = JSON.parse(fs2.readFileSync(file, "utf8"));
+          for (const key of Object.keys(state))
+            if (typeof saved[key] === "string")
+              state[key] = saved[key];
+        }
+      } catch {
+      }
+      const exists = (id) => typeof id === "string" && !!id && Object.hasOwn(config2.vaults || {}, id) && !!config2.getVaultPath(id);
+      function resolve(kind, authorized = []) {
+        const allowed = (id) => exists(id) && (kind !== "ai" || authorized.includes(id));
+        const preferred = state[kind === "ai" ? "aiDefaultVault" : "srvDefaultVault"];
+        return allowed(preferred) ? preferred : allowed(state.activeVault) ? state.activeVault : "";
+      }
+      function status(authorized = []) {
+        return {
+          availableVaults: Object.keys(config2.vaults || {}).map((id) => ({ id, remote: !!remoteRegistry.backendForVaultId(id) })),
+          ...state,
+          srvResolvedVault: resolve("srv"),
+          aiResolvedVault: resolve("ai", authorized)
+        };
+      }
+      function update(body, authorized = []) {
+        const fail = (message) => {
+          throw Object.assign(new Error(message), { code: "BAD_REQUEST" });
+        };
+        let key;
+        if (body.action === "active")
+          key = "activeVault";
+        else if (body.action === "set" && ["srv", "ai"].includes(body.kind))
+          key = `${body.kind}DefaultVault`;
+        else
+          fail("Invalid service vault action");
+        if (typeof body.vault !== "string" || body.vault !== "" && !exists(body.vault) || key === "activeVault" && !exists(body.vault))
+          fail("Vault not found");
+        if (key === "aiDefaultVault" && body.vault && !authorized.includes(body.vault))
+          fail("AI default vault is not authorized");
+        const next = { ...state, [key]: body.vault };
+        fs2.mkdirSync(config2.dataRoot, { recursive: true, mode: 448 });
+        const temp = `${file}.${crypto.randomUUID()}.tmp`;
+        fs2.writeFileSync(temp, JSON.stringify(next), { mode: 384, flag: "wx" });
+        fs2.renameSync(temp, file);
+        state = next;
+        return status(authorized);
+      }
+      return { resolve, status, update };
+    }
+    function setupServiceVaults2(app2, serviceVaults2, getAuthorized = () => []) {
+      function localOnly(req, res, next) {
+        if (req.headers.origin !== void 0 || !["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(req.socket.remoteAddress)) {
+          return res.status(403).json({ error: "Native local management only" });
+        }
+        res.setHeader("Cache-Control", "no-store");
+        next();
+      }
+      app2.get("/api/admin/service-vaults", localOnly, (_req, res) => res.json(serviceVaults2.status(getAuthorized())));
+      app2.post("/api/admin/service-vaults", localOnly, (req, res) => {
+        try {
+          res.json(serviceVaults2.update(req.body || {}, getAuthorized()));
+        } catch (error) {
+          res.status(error.code === "BAD_REQUEST" ? 400 : 500).json({ error: error.code === "BAD_REQUEST" ? error.message : "Service vault update failed" });
+        }
+      });
+    }
+    function redirectServiceVault2(serviceVaults2) {
+      return (req, res, next) => {
+        if (!["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(req.socket.remoteAddress) && !Object.hasOwn(req.query, "vault")) {
+          const vault = serviceVaults2.resolve("srv");
+          if (vault) {
+            const query = new URLSearchParams(req.query);
+            query.set("vault", vault);
+            res.setHeader("Cache-Control", "no-store");
+            return res.redirect(302, `${req.path}?${query}`);
+          }
+          return res.status(409).json({ error: "No service default vault; activate a vault or select a server default" });
+        }
+        next();
+      };
+    }
+    module2.exports = { createServiceVaults: createServiceVaults2, setupServiceVaults: setupServiceVaults2, redirectServiceVault: redirectServiceVault2 };
   }
 });
 
@@ -68673,11 +70848,45 @@ var require_archiver = __commonJS({
   }
 });
 
+// apps/ignis-server/server/webdav/background-reads.js
+var require_background_reads = __commonJS({
+  "apps/ignis-server/server/webdav/background-reads.js"(exports2, module2) {
+    var queues = /* @__PURE__ */ new WeakMap();
+    var CONCURRENCY = 4;
+    var MAX_QUEUED = 1024;
+    function runBackgroundRead(backend, read) {
+      let state = queues.get(backend);
+      if (!state) {
+        state = { active: 0, waiting: [] };
+        queues.set(backend, state);
+      }
+      if (state.waiting.length >= MAX_QUEUED) {
+        return Promise.reject(new Error("Background read queue full"));
+      }
+      return new Promise((resolve, reject) => {
+        state.waiting.push({ read, resolve, reject });
+        drain(state);
+      });
+    }
+    function drain(state) {
+      while (state.active < CONCURRENCY && state.waiting.length) {
+        const task = state.waiting.shift();
+        state.active++;
+        Promise.resolve().then(task.read).then(task.resolve, task.reject).finally(() => {
+          state.active--;
+          drain(state);
+        });
+      }
+    }
+    module2.exports = { runBackgroundRead };
+  }
+});
+
 // apps/ignis-server/server/routes/fs.js
 var require_fs = __commonJS({
   "apps/ignis-server/server/routes/fs.js"(exports2, module2) {
     var express2 = require_express2();
-    var fs2 = require("fs");
+    var fs2 = require_vault_fs();
     var path2 = require("path");
     var archiver = require_archiver();
     var config2 = require_config();
@@ -68701,12 +70910,15 @@ var require_fs = __commonJS({
       supersedePendingSubtree
     } = writeCoalescer2;
     var bootstrapCache2 = require_cache();
+    var { backendForPath } = require_registry();
+    var { runBackgroundRead } = require_background_reads();
+    writeCoalescer2.setFs(fs2);
     var router = express2.Router();
     function getVaultRoot(req, res) {
       const vaultId = req.query.vault || req.body?.vault || config2.defaultVaultId;
       const vaultPath = config2.getVaultPath(vaultId);
       if (!vaultPath) {
-        res.status(404).json({ error: "Vault not found", id: vaultId });
+        res.status(404).json({ error: "Vault not found", code: "ENOVAULT", id: vaultId });
         return null;
       }
       req._vaultId = vaultId;
@@ -68715,16 +70927,22 @@ var require_fs = __commonJS({
     function toRelative(vaultRoot, resolved) {
       return toVaultRel(path2.relative(vaultRoot, resolved));
     }
+    function isInTrash(p) {
+      return p === ".trash" || p.startsWith(".trash/");
+    }
+    function isUntracked(p) {
+      return watcher2.isIgnoredPath(p) && !isInTrash(p);
+    }
     function isApplicable(event) {
-      return !watcher2.isIgnoredPath(event.path) && !(event.toPath && watcher2.isIgnoredPath(event.toPath));
+      return !isUntracked(event.path) && !(event.toPath && isUntracked(event.toPath));
     }
     async function renameEvent(fromPath, toPath, toResolved) {
-      const fromIgnored = watcher2.isIgnoredPath(fromPath);
-      const toIgnored = watcher2.isIgnoredPath(toPath);
-      if (fromIgnored === toIgnored) {
+      const fromUntracked = isUntracked(fromPath);
+      const toUntracked = isUntracked(toPath);
+      if (fromUntracked === toUntracked) {
         return { type: "rename", path: fromPath, toPath };
       }
-      if (toIgnored) {
+      if (toUntracked) {
         return { type: "deleted", path: fromPath };
       }
       const stat = await fs2.promises.stat(toResolved).catch(() => null);
@@ -68772,12 +70990,12 @@ var require_fs = __commonJS({
       }
       const p = source === "body" ? req.body?.path : req.query.path;
       if (p === void 0 || p === null) {
-        res.status(400).json({ error: "Missing path parameter" });
+        res.status(400).json({ error: "Missing path parameter", code: "EINVAL" });
         return null;
       }
       const resolved = resolveVaultPath2(vaultRoot, p);
       if (!resolved) {
-        res.status(403).json({ error: "Path traversal rejected" });
+        res.status(403).json({ error: "Path traversal rejected", code: "EACCES" });
         return null;
       }
       req._vaultRoot = vaultRoot;
@@ -68943,20 +71161,38 @@ var require_fs = __commonJS({
         upload.busy = false;
       }
     });
+    var pathMutations = /* @__PURE__ */ new Map();
+    function queuePathMutation(resolved, type, fn) {
+      const previous = pathMutations.get(resolved);
+      if (type === "unlink" && previous?.type === "unlink")
+        return previous.operation;
+      const operation = previous ? previous.operation.catch(() => {
+      }).then(fn) : Promise.resolve().then(fn);
+      const entry = { type, operation };
+      pathMutations.set(resolved, entry);
+      operation.finally(() => {
+        if (pathMutations.get(resolved) === entry)
+          pathMutations.delete(resolved);
+      }).catch(() => {
+      });
+      return operation;
+    }
     router.post("/writeFile", async (req, res) => {
       const resolved = guardPath(req, res, "body");
       if (!resolved) {
         return;
       }
       try {
-        const dir = path2.dirname(resolved);
-        await fs2.promises.mkdir(dir, { recursive: true });
-        const encoding = req.body.encoding || "utf-8";
-        let data = req.body.content;
-        if (req.body.base64) {
-          data = Buffer.from(req.body.content, "base64");
-        }
-        const result = await writeCoalesced(resolved, data, encoding);
+        const result = await queuePathMutation(resolved, "write", async () => {
+          const dir = path2.dirname(resolved);
+          await fs2.promises.mkdir(dir, { recursive: true });
+          const encoding = req.body.encoding || "utf-8";
+          let data = req.body.content;
+          if (req.body.base64) {
+            data = Buffer.from(req.body.content, "base64");
+          }
+          return writeCoalesced(resolved, data, encoding);
+        });
         const rel = toRelative(req._vaultRoot, resolved);
         const buffered = getPending(resolved) !== null;
         res.json({ ok: true, mtime: result.mtime, size: result.size });
@@ -68974,8 +71210,9 @@ var require_fs = __commonJS({
         return;
       }
       try {
+        const data = req.body.base64 ? Buffer.from(req.body.content, "base64") : req.body.content;
         await flushPending(resolved);
-        await fs2.promises.appendFile(resolved, req.body.content, "utf-8");
+        await fs2.promises.appendFile(resolved, data, "utf-8");
         const rel = toRelative(req._vaultRoot, resolved);
         res.json({ ok: true });
         applyToTree(req, { type: "modified", path: rel });
@@ -69006,12 +71243,12 @@ var require_fs = __commonJS({
         return;
       }
       if (!req.body?.oldPath || !req.body?.newPath) {
-        return res.status(400).json({ error: "Missing oldPath or newPath" });
+        return res.status(400).json({ error: "Missing oldPath or newPath", code: "EINVAL" });
       }
       const oldResolved = resolveVaultPath2(vaultRoot, req.body.oldPath);
       const newResolved = resolveVaultPath2(vaultRoot, req.body.newPath);
       if (!oldResolved || !newResolved) {
-        return res.status(403).json({ error: "Invalid path" });
+        return res.status(403).json({ error: "Invalid path", code: "EACCES" });
       }
       try {
         await flushPendingSubtree(oldResolved);
@@ -69038,12 +71275,12 @@ var require_fs = __commonJS({
         return;
       }
       if (!req.body?.src || !req.body?.dest) {
-        return res.status(400).json({ error: "Missing src or dest" });
+        return res.status(400).json({ error: "Missing src or dest", code: "EINVAL" });
       }
       const srcResolved = resolveVaultPath2(vaultRoot, req.body.src);
       const destResolved = resolveVaultPath2(vaultRoot, req.body.dest);
       if (!srcResolved || !destResolved) {
-        return res.status(403).json({ error: "Invalid path" });
+        return res.status(403).json({ error: "Invalid path", code: "EACCES" });
       }
       try {
         await flushPending(srcResolved);
@@ -69067,13 +71304,16 @@ var require_fs = __commonJS({
       }
       const rel = toRelative(req._vaultRoot, resolved);
       try {
-        await supersedePending(
+        await queuePathMutation(
           resolved,
-          () => fs2.promises.unlink(resolved).catch((e) => {
-            if (e.code !== "ENOENT") {
-              throw e;
-            }
-          })
+          "unlink",
+          () => supersedePending(
+            resolved,
+            () => fs2.promises.unlink(resolved).catch((e) => {
+              if (e.code !== "ENOENT")
+                throw e;
+            })
+          )
         );
         res.json({ ok: true });
         applyToTree(req, { type: "deleted", path: rel });
@@ -69133,6 +71373,30 @@ var require_fs = __commonJS({
         return;
       }
       try {
+        if (backendForPath(resolved)) {
+          const buffered = getPending(resolved);
+          let size;
+          let ctime;
+          if (buffered) {
+            size = estimateSize(buffered.data, buffered.encoding);
+          } else {
+            const current = await fs2.promises.stat(resolved);
+            if (current.isDirectory()) {
+              res.json({ type: "directory" });
+              return;
+            }
+            size = current.size;
+            ctime = creationTime(current);
+          }
+          const times2 = { size, mtime: Number(req.body.mtime), ctime: ctime || Number(req.body.mtime) };
+          res.json({ type: "file", ...times2 });
+          queuePathMutation(resolved, "utimes", async () => {
+            await flushPending(resolved);
+            await fs2.promises.utimes(resolved, req.body.atime / 1e3, req.body.mtime / 1e3);
+          }).catch((e) => console.warn("[webdav] background utimes failed:", e.message));
+          applyToTree(req, { type: "modified", path: toRelative(req._vaultRoot, resolved), stat: times2 });
+          return;
+        }
         await flushPending(resolved);
         await fs2.promises.utimes(
           resolved,
@@ -69166,7 +71430,7 @@ var require_fs = __commonJS({
       }
       const paths = Array.isArray(req.body?.paths) ? req.body.paths : [];
       if (paths.length > 1e3) {
-        return res.status(400).json({ error: "too many paths in batch-read" });
+        return res.status(400).json({ error: "too many paths in batch-read", code: "EINVAL" });
       }
       if (paths.length === 0) {
         return res.json({ files: {} });
@@ -69188,7 +71452,9 @@ var require_fs = __commonJS({
               }
               return;
             }
-            const data = await fs2.promises.readFile(resolved, "utf-8");
+            const remote = req.body?.background === true ? backendForPath(resolved) : null;
+            const read = () => fs2.promises.readFile(resolved, "utf-8");
+            const data = remote ? await runBackgroundRead(remote.backend, read) : await read();
             files[relPath] = data;
           } catch {
           }
@@ -69204,7 +71470,7 @@ var require_fs = __commonJS({
       try {
         const entry = await bootstrapCache2.getOrBuild(req._vaultId);
         if (!entry) {
-          return res.status(404).json({ error: "Vault not found" });
+          return res.status(404).json({ error: "Vault not found", code: "ENOVAULT" });
         }
         res.setHeader("Cache-Control", "no-store");
         res.setHeader("ETag", entry.etag);
@@ -69216,6 +71482,47 @@ var require_fs = __commonJS({
         res.status(500).json(sanitizeError(e));
       }
     });
+    async function pipeRemoteFile(req, res, remote, filename) {
+      let start;
+      let end;
+      const range = req.headers.range;
+      if (range) {
+        const m = /^bytes=(\d*)-(\d*)$/.exec(String(range).trim());
+        if (m && m[1] !== "") {
+          start = Number(m[1]);
+          end = m[2] === "" ? void 0 : Number(m[2]);
+        }
+      }
+      const { status, headers, stream } = await remote.backend.openReadStream(
+        remote.rel,
+        { start, end }
+      );
+      if (status === 404) {
+        stream.resume();
+        res.status(404).json({ error: "ENOENT: no such file", code: "ENOENT" });
+        return;
+      }
+      if (status !== 200 && status !== 206) {
+        stream.resume();
+        res.status(status >= 400 ? status : 502).json({ error: "WebDAV read failed", status });
+        return;
+      }
+      res.status(status);
+      res.setHeader("Accept-Ranges", "bytes");
+      res.type(path2.extname(filename) || ".bin");
+      if (headers["content-range"]) {
+        res.setHeader("Content-Range", headers["content-range"]);
+      }
+      if (headers["content-length"]) {
+        res.setHeader("Content-Length", headers["content-length"]);
+      }
+      if (headers.etag) {
+        res.setHeader("ETag", headers.etag);
+      }
+      stream.on("error", () => res.destroy());
+      res.on("close", () => stream.destroy());
+      stream.pipe(res);
+    }
     router.get("/download", async (req, res) => {
       const resolved = guardPath(req, res);
       if (!resolved) {
@@ -69235,12 +71542,16 @@ var require_fs = __commonJS({
         }
         const stat = await fs2.promises.stat(resolved);
         if (stat.isDirectory()) {
-          return res.status(400).json({ error: "Use /download-zip for directories" });
+          return res.status(400).json({ error: "Use /download-zip for directories", code: "EISDIR" });
         }
         res.setHeader(
           "Content-Disposition",
           encodeContentDispositionFilename(filename)
         );
+        const remote = remoteVaults.backendForPath(resolved);
+        if (remote) {
+          return pipeRemoteFile(req, res, remote, filename);
+        }
         res.sendFile(resolved);
       } catch (e) {
         res.status(e.code === "ENOENT" ? 404 : 500).json(sanitizeError(e));
@@ -69254,7 +71565,7 @@ var require_fs = __commonJS({
       try {
         const stat = await fs2.promises.stat(resolved);
         if (!stat.isDirectory()) {
-          return res.status(400).json({ error: "Not a directory" });
+          return res.status(400).json({ error: "Not a directory", code: "ENOTDIR" });
         }
         await flushPendingSubtree(resolved);
         const folderName = path2.basename(resolved);
@@ -69279,109 +71590,6 @@ var require_fs = __commonJS({
       }
     });
     module2.exports = router;
-  }
-});
-
-// apps/ignis-server/server/cache/reconcile.js
-var require_reconcile = __commonJS({
-  "apps/ignis-server/server/cache/reconcile.js"(exports2, module2) {
-    var { watcher: watcher2 } = require_src2();
-    var config2 = require_config();
-    var bootstrapCache2 = require_cache();
-    var RECONCILE_INTERVAL_MS = 30 * 60 * 1e3;
-    var RECENT_CRAWL_MS = 60 * 1e3;
-    var RECONCILE_RELEASE_MS = 300 * 1e3;
-    var timers = /* @__PURE__ */ new Map();
-    var queuedVaults = /* @__PURE__ */ new Set();
-    var runningReconcile = null;
-    var reconcilingVault = null;
-    function runReconcile(vaultId) {
-      let timer = null;
-      const released = new Promise((resolve) => {
-        timer = setTimeout(() => {
-          console.warn(
-            `[tree-reconcile] vault=${vaultId} reconcile has not completed in ${Math.round(RECONCILE_RELEASE_MS / 1e3)}s, resuming schedule`
-          );
-          resolve();
-        }, RECONCILE_RELEASE_MS);
-        timer.unref?.();
-      });
-      const work = Promise.resolve().then(() => bootstrapCache2.reconcileVault(vaultId)).catch((e) => {
-        if (config2.getVaultPath(vaultId)) {
-          console.warn(`[tree-reconcile] vault=${vaultId} failed:`, e.message);
-        }
-      }).finally(() => clearTimeout(timer));
-      return Promise.race([work, released]);
-    }
-    function pump() {
-      if (runningReconcile || queuedVaults.size === 0) {
-        return;
-      }
-      const vaultId = queuedVaults.values().next().value;
-      queuedVaults.delete(vaultId);
-      reconcilingVault = vaultId;
-      runningReconcile = runReconcile(vaultId).then(() => {
-        runningReconcile = null;
-        reconcilingVault = null;
-        pump();
-      });
-    }
-    function scheduleReconcile(vaultId) {
-      if (queuedVaults.has(vaultId) || reconcilingVault === vaultId) {
-        return;
-      }
-      queuedVaults.add(vaultId);
-      pump();
-    }
-    function scheduleUnlessRecent(vaultId) {
-      if (Date.now() - bootstrapCache2.lastCrawlAt(vaultId) < RECENT_CRAWL_MS) {
-        return;
-      }
-      scheduleReconcile(vaultId);
-    }
-    function tick(vaultId) {
-      if (!watcher2.isWatching(vaultId)) {
-        cancelVault(vaultId);
-        return;
-      }
-      scheduleUnlessRecent(vaultId);
-    }
-    function startSchedule(vaultId) {
-      scheduleUnlessRecent(vaultId);
-      if (timers.has(vaultId)) {
-        return;
-      }
-      const timer = setInterval(() => tick(vaultId), RECONCILE_INTERVAL_MS);
-      timer.unref?.();
-      timers.set(vaultId, timer);
-    }
-    function cancelVault(vaultId) {
-      clearInterval(timers.get(vaultId));
-      timers.delete(vaultId);
-      queuedVaults.delete(vaultId);
-    }
-    function _reset() {
-      for (const timer of timers.values()) {
-        clearInterval(timer);
-      }
-      timers.clear();
-      queuedVaults.clear();
-      runningReconcile = null;
-      reconcilingVault = null;
-    }
-    async function _drain() {
-      while (runningReconcile || queuedVaults.size > 0) {
-        pump();
-        await runningReconcile;
-      }
-    }
-    module2.exports = {
-      startSchedule,
-      scheduleReconcile,
-      cancelVault,
-      _reset,
-      _drain
-    };
   }
 });
 
@@ -69418,7 +71626,240 @@ var require_lifecycle = __commonJS({
         throw e;
       }
     }
-    module2.exports = { setWss, withWatcherStopped };
+    function closeVaultSockets(vaultId) {
+      wss2?.closeVaultSockets(vaultId);
+    }
+    module2.exports = { setWss, withWatcherStopped, closeVaultSockets };
+  }
+});
+
+// apps/ignis-server/server/webdav/remote-watcher.js
+var require_remote_watcher = __commonJS({
+  "apps/ignis-server/server/webdav/remote-watcher.js"(exports2, module2) {
+    var { watcher: watcher2 } = require_src2();
+    var DEFAULT_INTERVAL_MS = 1e4;
+    var MIN_INTERVAL_MS = 3e3;
+    var MAX_IDLE_INTERVAL_MS = 5 * 60 * 1e3;
+    var MAX_TRACKED_CLIENTS = 64;
+    var MAX_EVENTS_PER_POLL = 200;
+    var pollers = /* @__PURE__ */ new Map();
+    function snapshotOf(tree) {
+      const map = /* @__PURE__ */ new Map();
+      for (const [rel, meta] of Object.entries(tree)) {
+        map.set(rel, {
+          type: meta.type,
+          size: meta.size || 0,
+          mtime: meta.mtime || 0,
+          ctime: meta.ctime || meta.mtime || 0
+        });
+      }
+      return map;
+    }
+    function diff(previous, next) {
+      const events = [];
+      for (const [rel, meta] of next) {
+        const before = previous.get(rel);
+        const stat = {
+          size: meta.size || 0,
+          mtime: meta.mtime || 0,
+          ctime: meta.ctime || meta.mtime || 0
+        };
+        if (before === void 0) {
+          events.push({ type: meta.type === "directory" ? "folder-created" : "created", path: rel, stat });
+          continue;
+        }
+        if (before.type !== meta.type) {
+          events.push({ type: "deleted", path: rel });
+          events.push({ type: meta.type === "directory" ? "folder-created" : "created", path: rel, stat });
+          continue;
+        }
+        if (before.size !== meta.size || before.mtime !== meta.mtime) {
+          events.push({
+            type: meta.type === "directory" ? "folder-created" : "modified",
+            path: rel,
+            stat
+          });
+        }
+      }
+      for (const rel of previous.keys()) {
+        if (!next.has(rel)) {
+          events.push({ type: "deleted", path: rel });
+        }
+      }
+      return events;
+    }
+    function isPaused(entry) {
+      if (!entry.clients || entry.clients.size === 0)
+        return false;
+      for (const visible of entry.clients.values()) {
+        if (visible)
+          return false;
+      }
+      return true;
+    }
+    function nextInterval(entry, result) {
+      const base = entry.baseIntervalMs || entry.intervalMs;
+      if (result && (result.events > 0 || result.remaining > 0))
+        return base;
+      if (result && result.skipped)
+        return entry.intervalMs;
+      return Math.min(MAX_IDLE_INTERVAL_MS, Math.max(base, entry.intervalMs * 2));
+    }
+    async function pollOnce(vaultId, entry) {
+      if (entry.stopped || isPaused(entry) || !watcher2.hasListeners(vaultId)) {
+        return { skipped: true, events: 0 };
+      }
+      let listed;
+      const startedAt = Date.now();
+      try {
+        listed = await entry.backend.listTree();
+        entry.lastCostMs = Date.now() - startedAt;
+        if (listed.stats?.truncated)
+          throw new Error("WebDAV \u76EE\u5F55\u626B\u63CF\u88AB\u622A\u65AD");
+      } catch (e) {
+        console.warn("[webdav] Poll failed for", vaultId + ":", e.message);
+        return { error: "WebDAV poll failed", events: 0 };
+      }
+      if (entry.stopped || !watcher2.hasListeners(vaultId)) {
+        return { skipped: true, events: 0 };
+      }
+      const next = snapshotOf(listed.tree);
+      if (entry.snapshot === null) {
+        entry.snapshot = next;
+        return { events: 0, seeded: true };
+      }
+      const changes = diff(entry.snapshot, next);
+      let emitted = 0;
+      for (const event of changes.slice(0, MAX_EVENTS_PER_POLL)) {
+        if (entry.stopped || !watcher2.hasListeners(vaultId) || !watcher2.emitEvent(vaultId, event))
+          break;
+        if (event.type === "deleted")
+          entry.snapshot.delete(event.path);
+        else
+          entry.snapshot.set(event.path, next.get(event.path));
+        emitted++;
+      }
+      return { events: emitted, remaining: changes.length - emitted };
+    }
+    async function refresh(vaultId) {
+      const entry = pollers.get(vaultId);
+      if (!entry || entry.stopped) {
+        return { skipped: true, events: 0 };
+      }
+      if (entry.refreshTask) {
+        return entry.refreshTask;
+      }
+      entry.running = true;
+      entry.refreshTask = pollOnce(vaultId, entry).catch(() => ({ events: 0 })).finally(() => {
+        entry.running = false;
+        entry.refreshTask = null;
+      });
+      return entry.refreshTask;
+    }
+    async function start(vaultId, backend, options = {}) {
+      if (pollers.has(vaultId)) {
+        return pollers.get(vaultId);
+      }
+      const configuredInterval = Number(options.intervalMs);
+      const requestedInterval = Math.max(
+        MIN_INTERVAL_MS,
+        Number.isFinite(configuredInterval) && configuredInterval > 0 ? configuredInterval : DEFAULT_INTERVAL_MS
+      );
+      const entry = {
+        backend,
+        snapshot: null,
+        intervalMs: requestedInterval,
+        baseIntervalMs: requestedInterval,
+        clients: /* @__PURE__ */ new Map(),
+        timer: null,
+        running: false,
+        refreshTask: null,
+        stopped: false
+      };
+      pollers.set(vaultId, entry);
+      let snapshot = null;
+      try {
+        const listed = await backend.listTree();
+        if (listed.stats?.truncated)
+          throw new Error("WebDAV \u76EE\u5F55\u626B\u63CF\u88AB\u622A\u65AD");
+        snapshot = snapshotOf(listed.tree);
+      } catch (e) {
+        console.warn("[webdav] Initial snapshot failed for", vaultId + ":", e.message);
+      }
+      if (entry.stopped)
+        return entry;
+      entry.snapshot = snapshot;
+      const arm = () => {
+        if (entry.stopped)
+          return;
+        clearTimeout(entry.timer);
+        entry.timer = setTimeout(async () => {
+          let result;
+          try {
+            result = await refresh(vaultId);
+          } finally {
+            entry.intervalMs = nextInterval(entry, result);
+            arm();
+          }
+        }, entry.intervalMs);
+        if (typeof entry.timer.unref === "function")
+          entry.timer.unref();
+      };
+      entry.arm = arm;
+      arm();
+      pollers.set(vaultId, entry);
+      return entry;
+    }
+    function setVisibility(vaultId, clientId, visible) {
+      const entry = pollers.get(vaultId);
+      if (!entry || entry.stopped || typeof clientId !== "string" || !clientId)
+        return false;
+      const wasPaused = isPaused(entry);
+      entry.clients.delete(clientId);
+      entry.clients.set(clientId, Boolean(visible));
+      while (entry.clients.size > MAX_TRACKED_CLIENTS) {
+        entry.clients.delete(entry.clients.keys().next().value);
+      }
+      if (visible && entry.arm) {
+        entry.intervalMs = entry.baseIntervalMs;
+        clearTimeout(entry.timer);
+        entry.timer = null;
+        refresh(vaultId).finally(() => entry.arm());
+      } else if (!wasPaused && isPaused(entry)) {
+        console.log(`[webdav] vault=${vaultId} all clients hidden; polling paused`);
+      }
+      return true;
+    }
+    function stop(vaultId) {
+      const entry = pollers.get(vaultId);
+      if (!entry) {
+        return false;
+      }
+      entry.stopped = true;
+      clearTimeout(entry.timer);
+      pollers.delete(vaultId);
+      return true;
+    }
+    function stopAll() {
+      for (const vaultId of Array.from(pollers.keys())) {
+        stop(vaultId);
+      }
+    }
+    module2.exports = {
+      start,
+      refresh,
+      setVisibility,
+      stop,
+      stopAll,
+      diff,
+      snapshotOf,
+      pollOnce,
+      DEFAULT_INTERVAL_MS,
+      MIN_INTERVAL_MS,
+      MAX_IDLE_INTERVAL_MS,
+      MAX_EVENTS_PER_POLL,
+      nextInterval
+    };
   }
 });
 
@@ -69432,8 +71873,9 @@ var require_vault = __commonJS({
     var bootstrapCache2 = require_cache();
     var settings2 = require_settings();
     var treeReconcile2 = require_reconcile();
-    var { withWatcherStopped } = require_lifecycle();
+    var { withWatcherStopped, closeVaultSockets } = require_lifecycle();
     var { sanitizeError } = require_src2();
+    var remoteVaults2 = require_registry();
     var router = express2.Router();
     var WINDOWS_RESERVED = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i;
     var REFRESH_COOLDOWN_MS = 10 * 1e3;
@@ -69450,12 +71892,43 @@ var require_vault = __commonJS({
       }
       return !WINDOWS_RESERVED.test(name);
     }
+    router.post("/webdav/disable", async (req, res) => {
+      if (!["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(req.socket.remoteAddress) || req.headers.origin) {
+        return res.status(403).json({ error: "Native local management only" });
+      }
+      res.set("Cache-Control", "no-store");
+      const remoteWatcher = require_remote_watcher();
+      const { watcher: watcher2 } = require_src2();
+      const disabled = remoteVaults2.list().map(({ vaultId }) => vaultId);
+      const stopping = [];
+      for (const id of disabled) {
+        remoteVaults2.unmount(id);
+        remoteWatcher.stop(id);
+        treeReconcile2.cancelVault(id);
+        bootstrapCache2.invalidateVault(id);
+        stopping.push(watcher2.stopWatching(id));
+        closeVaultSockets(id);
+      }
+      config2.refreshVaults();
+      await Promise.all(stopping);
+      res.json({ ok: true, disabled, localVault: Object.keys(config2.vaults)[0] || "" });
+    });
+    router.post("/webdav/visibility", (req, res) => {
+      res.set("Cache-Control", "no-store");
+      const { vault, client, visible } = req.body || {};
+      if (typeof vault !== "string" || typeof client !== "string" || client.length > 64 || typeof visible !== "boolean") {
+        return res.status(400).json({ error: "Invalid visibility report" });
+      }
+      const applied = require_remote_watcher().setVisibility(vault, client, visible);
+      res.json({ ok: true, applied });
+    });
     router.get("/list", (req, res) => {
       config2.refreshVaults();
       const list = Object.entries(config2.vaults).map(([id, vaultPath]) => ({
         id,
         name: id,
-        path: vaultPath
+        path: vaultPath,
+        remote: remoteVaults2.isRemoteVault(id)
       }));
       res.json(list);
     });
@@ -69519,6 +71992,9 @@ var require_vault = __commonJS({
       if (!vaultPath) {
         return res.status(404).json({ error: "Vault not found" });
       }
+      if (remoteVaults2.isRemoteVault(vaultId)) {
+        return res.status(501).json({ error: "Renaming WebDAV vaults is not supported" });
+      }
       if (newName !== vaultId && Object.prototype.hasOwnProperty.call(config2.vaults, newName)) {
         return res.status(409).json({ error: `A vault with name: ${newName} already exists` });
       }
@@ -69554,6 +72030,9 @@ var require_vault = __commonJS({
       const vaultPath = config2.getVaultPath(vaultId);
       if (!vaultPath) {
         return res.status(404).json({ error: "Vault not found" });
+      }
+      if (remoteVaults2.isRemoteVault(vaultId)) {
+        return res.status(501).json({ error: "Removing WebDAV vaults is not supported" });
       }
       try {
         await withWatcherStopped(
@@ -70798,8 +73277,8 @@ var require_lan_share = __commonJS({
       });
     }
     function loopbackOnly(req, res, next) {
-      const ip = req.ip || "";
-      if (ip === "127.0.0.1" || ip === "::1" || ip === "::ffff:127.0.0.1") {
+      const ip = req.socket.remoteAddress;
+      if (req.headers.origin === void 0 && (ip === "127.0.0.1" || ip === "::1" || ip === "::ffff:127.0.0.1")) {
         return next();
       }
       return res.status(403).send("403 loopback only");
@@ -74734,6 +77213,271 @@ var require_inspect2 = __commonJS({
   }
 });
 
+// apps/ignis-server/server/ai-lan/remote-vault.js
+var require_remote_vault = __commonJS({
+  "apps/ignis-server/server/ai-lan/remote-vault.js"(exports2, module2) {
+    var crypto = require("crypto");
+    var path2 = require("path");
+    var { createQueries } = require_query2();
+    var { parseNote } = require_metadata();
+    var MAX_FILE_BYTES = 1024 * 1024;
+    var MAX_LIST_ENTRIES = 500;
+    var MAX_SEARCH_FILES = 500;
+    var MAX_SEARCH_ENTRIES = 1e4;
+    var MAX_SEARCH_BYTES = 8 * 1024 * 1024;
+    var MAX_SEARCH_MATCHES = 100;
+    var MAX_SEARCH_DEPTH = 32;
+    var fail = (code, message) => Object.assign(new Error(message), { code });
+    var revision = (content) => crypto.createHash("sha256").update(content).digest("hex");
+    var strongTag = (etag) => typeof etag === "string" && /^"[\x21\x23-\x7e\x80-\xff]*"$/.test(etag);
+    function cleanPath(input, file = true) {
+      if (typeof input !== "string" || input.length > 1024 || input.includes("\0") || input.includes("\\") || path2.posix.isAbsolute(input) || /^[A-Za-z]:/.test(input)) {
+        throw fail("BAD_REQUEST", "Invalid path");
+      }
+      const parts = input.split("/").filter((part) => part && part !== ".");
+      if (parts.some((part) => part === ".." || part.startsWith(".")))
+        throw fail("FORBIDDEN", "Path is not allowed");
+      if (file && (!parts.length || !parts.at(-1).endsWith(".md")))
+        throw fail("FORBIDDEN", "Only Markdown files are allowed");
+      return parts.join("/");
+    }
+    function createRemoteVaultTools({ registry, access, assertSession, assertOpen, backups, cache }) {
+      function context(params, tokenHash, generation, write = false) {
+        const backend = registry.backendForVaultId(params.vaultId);
+        function check() {
+          assertOpen();
+          assertSession(generation, tokenHash);
+          if (!access.allows(params.vaultId, write))
+            throw fail("FORBIDDEN", "Obsidian vault is not authorized or is read-only");
+          if (!backend || registry.backendForVaultId(params.vaultId) !== backend) {
+            throw fail("UNAVAILABLE", "Remote vault is no longer mounted");
+          }
+        }
+        check();
+        return { backend, check, async wait(task) {
+          check();
+          try {
+            return await task();
+          } catch (err) {
+            const codes = {
+              ENOENT: "NOT_FOUND",
+              EACCES: "FORBIDDEN",
+              ENOTSUP: "UNSUPPORTED",
+              ENOTEMPTY: "CONFLICT",
+              EPRECONDITION: "CONFLICT",
+              EBUSY: "UNAVAILABLE",
+              ENOSPC: "UNAVAILABLE",
+              EIO: "UNAVAILABLE",
+              ETIMEDOUT: "UNAVAILABLE"
+            };
+            const code = codes[err.code] || (err.name === "WebdavError" && err.status === 0 ? "UNAVAILABLE" : void 0);
+            if (code)
+              throw fail(code, "Remote vault operation failed: " + code);
+            throw err;
+          } finally {
+            check();
+          }
+        } };
+      }
+      async function load(ctx, notePath, versioned = false) {
+        const stat = await ctx.wait(() => ctx.backend.stat(notePath));
+        if (!stat.isFile() || stat.isSymbolicLink?.())
+          throw fail("FORBIDDEN", "Invalid Markdown file");
+        if (stat.size > MAX_FILE_BYTES)
+          throw fail("LIMIT_EXCEEDED", "File is too large");
+        let item;
+        if (typeof ctx.backend.readVersioned === "function") {
+          item = await ctx.wait(() => ctx.backend.readVersioned(notePath, { maxBytes: MAX_FILE_BYTES }));
+        } else {
+          if (versioned)
+            throw fail("UNSUPPORTED", "WebDAV backend does not support safe conditional writes");
+          const data = await ctx.wait(() => ctx.backend.readFile(notePath, "utf8"));
+          item = { content: Buffer.isBuffer(data) ? data.toString("utf8") : data, etag: null };
+        }
+        if (typeof item.content !== "string")
+          throw fail("BAD_REQUEST", "Invalid Markdown content");
+        if (Buffer.byteLength(item.content) > MAX_FILE_BYTES)
+          throw fail("LIMIT_EXCEEDED", "File is too large");
+        return { path: notePath, content: item.content, revision: revision(item.content), etag: item.etag, modifiedAt: stat.mtimeMs };
+      }
+      function visible(entry) {
+        if (typeof entry.name !== "string" || !entry.name || entry.name.includes("/") || entry.name.includes("\\") || entry.name.includes("\0")) {
+          throw fail("FORBIDDEN", "Invalid remote directory entry");
+        }
+        return !entry.name.startsWith(".") && !entry.isSymbolicLink?.() && (entry.isDirectory() || entry.isFile() && entry.name.endsWith(".md"));
+      }
+      async function scan(ctx, onNote) {
+        const notes = [];
+        let entries = 0;
+        let bytes = 0;
+        async function walk(directory, depth) {
+          const children = await ctx.wait(() => ctx.backend.readdir(directory));
+          for (const entry of children) {
+            ctx.check();
+            if (++entries > MAX_SEARCH_ENTRIES)
+              throw fail("LIMIT_EXCEEDED", "Vault entry budget exceeded");
+            if (!visible(entry))
+              continue;
+            const relative = cleanPath(directory ? `${directory}/${entry.name}` : entry.name, false);
+            if (entry.isDirectory()) {
+              if (depth >= MAX_SEARCH_DEPTH)
+                throw fail("LIMIT_EXCEEDED", "Vault depth budget exceeded");
+              if (await walk(relative, depth + 1)) {
+                ctx.check();
+                return true;
+              }
+              ctx.check();
+            } else {
+              if (notes.length >= MAX_SEARCH_FILES)
+                throw fail("LIMIT_EXCEEDED", "Vault file budget exceeded");
+              const { etag: _etag, ...note } = await load(ctx, relative);
+              ctx.check();
+              if ((bytes += Buffer.byteLength(note.content)) > MAX_SEARCH_BYTES)
+                throw fail("LIMIT_EXCEEDED", "Vault byte budget exceeded");
+              notes.push(note);
+              if (onNote?.(note))
+                return true;
+            }
+          }
+          return false;
+        }
+        await walk("", 0);
+        ctx.check();
+        return notes.sort((a, b) => a.path.localeCompare(b.path));
+      }
+      async function read(params, tokenHash, generation) {
+        const ctx = context(params, tokenHash, generation);
+        const { etag: _etag, modifiedAt: _modifiedAt, ...note } = await load(ctx, cleanPath(params.path));
+        ctx.check();
+        return note;
+      }
+      async function scanNotes(params, tokenHash, generation) {
+        const ctx = context(params, tokenHash, generation);
+        const notes = await scan(ctx);
+        ctx.check();
+        return notes;
+      }
+      async function dispatch(method, params, tokenHash, generation) {
+        if (!params || typeof params !== "object" || Array.isArray(params))
+          throw fail("BAD_REQUEST", "Expected an object");
+        const writing = ["create", "edit", "append", "patch", "restore"].includes(method);
+        const ctx = context(params, tokenHash, generation, writing);
+        if (method === "list") {
+          const directory = cleanPath(params.path ?? "", false);
+          const stat = await ctx.wait(() => ctx.backend.stat(directory));
+          if (!stat.isDirectory() || stat.isSymbolicLink?.())
+            throw fail("BAD_REQUEST", "Path is not a directory");
+          const entries = await ctx.wait(() => ctx.backend.readdir(directory));
+          if (entries.length > MAX_LIST_ENTRIES)
+            throw fail("LIMIT_EXCEEDED", "Directory has too many entries");
+          return entries.filter(visible).map((entry) => ({ name: entry.name, type: entry.isDirectory() ? "directory" : "file" }));
+        }
+        if (method === "read") {
+          const { etag: _etag, modifiedAt: _modifiedAt, ...note } = await load(ctx, cleanPath(params.path));
+          ctx.check();
+          return note;
+        }
+        if (method === "search") {
+          if (typeof params.query !== "string" || !params.query || params.query.length > 256)
+            throw fail("BAD_REQUEST", "Invalid search query");
+          const results = [];
+          await scan(ctx, (note) => {
+            const index = note.content.toLocaleLowerCase().indexOf(params.query.toLocaleLowerCase());
+            if (index >= 0)
+              results.push({ path: note.path, excerpt: note.content.slice(Math.max(0, index - 80), index + params.query.length + 160) });
+            return results.length >= MAX_SEARCH_MATCHES;
+          });
+          ctx.check();
+          return results;
+        }
+        if (["tasks", "outline", "read_lines", "metadata", "query", "tags", "links", "backlinks"].includes(method)) {
+          const single = ["outline", "read_lines", "metadata", "links", "backlinks"].includes(method);
+          const note = single ? await load(ctx, cleanPath(params.path)) : null;
+          ctx.check();
+          const notes = ["tasks", "query", "tags", "backlinks"].includes(method) ? await scan(ctx) : [];
+          ctx.check();
+          const queries = createQueries({ scan: () => notes, read: () => note, parseNote });
+          return queries[method === "read_lines" ? "readLines" : method](params);
+        }
+        if (method === "backups")
+          return ctx.wait(() => backups.list({ vaultId: params.vaultId, path: cleanPath(params.path) }));
+        if (method === "inspect")
+          throw fail("UNSUPPORTED", "Remote file inspection is not supported; use Markdown read");
+        if (!writing)
+          throw fail("METHOD_NOT_FOUND", "Unknown method");
+        const notePath = cleanPath(params.path);
+        if (typeof ctx.backend.conditionalWrite !== "function")
+          throw fail("UNSUPPORTED", "WebDAV backend does not support safe conditional writes");
+        let content;
+        let etag;
+        if (method === "create") {
+          content = params.content;
+          if (typeof content !== "string" || Buffer.byteLength(content) > MAX_FILE_BYTES)
+            throw fail("BAD_REQUEST", "Invalid content");
+        } else {
+          if (typeof params.expectedRevision !== "string" || !/^[0-9a-f]{64}$/.test(params.expectedRevision))
+            throw fail("BAD_REQUEST", "expectedRevision is required");
+          const current = await load(ctx, notePath, true);
+          ctx.check();
+          if (current.revision !== params.expectedRevision)
+            throw fail("CONFLICT", "Revision does not match");
+          if (!strongTag(current.etag))
+            throw fail("UNSUPPORTED", "A strong WebDAV ETag is required for safe writes");
+          etag = current.etag;
+          content = params.content;
+          if (method === "append") {
+            if (typeof params.content !== "string")
+              throw fail("BAD_REQUEST", "Invalid content");
+            content = current.content + params.content;
+          }
+          if (method === "patch") {
+            if (typeof params.oldText !== "string" || !params.oldText || typeof params.newText !== "string")
+              throw fail("BAD_REQUEST", "oldText and newText required");
+            const first = current.content.indexOf(params.oldText);
+            if (first < 0 || current.content.indexOf(params.oldText, first + 1) >= 0)
+              throw fail("CONFLICT", "oldText must match exactly once");
+            content = current.content.slice(0, first) + params.newText + current.content.slice(first + params.oldText.length);
+          }
+          if (method === "restore")
+            content = (await ctx.wait(() => backups.read({ vaultId: params.vaultId, path: notePath, backupId: params.backupId }))).content;
+          ctx.check();
+          if (typeof content !== "string")
+            throw fail("BAD_REQUEST", "Invalid content");
+          if (Buffer.byteLength(content) > MAX_FILE_BYTES)
+            throw fail("LIMIT_EXCEEDED", "File is too large");
+          await ctx.wait(() => backups.save({ vaultId: params.vaultId, path: notePath, content: current.content, revision: current.revision }));
+          ctx.check();
+        }
+        let committed = false;
+        try {
+          await ctx.wait(async () => {
+            await ctx.backend.conditionalWrite(notePath, content, { etag, create: method === "create" });
+            committed = true;
+          });
+          ctx.check();
+          const result = { path: notePath, revision: revision(content) };
+          if (cache) {
+            try {
+              await ctx.wait(() => cache.applyMutation(params.vaultId, { type: method === "create" ? "created" : "modified", path: notePath }));
+            } catch {
+              ctx.check();
+              return { ...result, committed: true, warning: "CACHE_REFRESH_FAILED" };
+            }
+            ctx.check();
+          }
+          return result;
+        } catch (err) {
+          if (committed)
+            err.committed = true;
+          throw err;
+        }
+      }
+      return { dispatch, read, scanNotes };
+    }
+    module2.exports = { createRemoteVaultTools };
+  }
+});
+
 // apps/ignis-server/server/ai-lan/index.js
 var require_ai_lan = __commonJS({
   "apps/ignis-server/server/ai-lan/index.js"(exports2, module2) {
@@ -74809,8 +77553,18 @@ var require_ai_lan = __commonJS({
       const deviceFile = path2.join(dataDir, "device-id");
       const clientsFile = path2.join(dataDir, "clients.json");
       const access = createAccessPolicy(dataDir, () => config2.vaults || {});
+      const serviceVaults2 = options.serviceVaults || require_service_vaults().createServiceVaults(config2);
       const backups = createBackupStore(dataDir);
       const queries = createQueries({ scan: scanNotes, read, parseNote });
+      const remoteRegistry = require_registry();
+      const remoteTools = require_remote_vault().createRemoteVaultTools({
+        registry: remoteRegistry,
+        access,
+        assertSession,
+        assertOpen,
+        backups,
+        cache
+      });
       let deviceId;
       let clients = [];
       let revocationPending = false;
@@ -74847,7 +77601,8 @@ var require_ai_lan = __commonJS({
           discoveryAvailable,
           discoveryError,
           access: access.status(),
-          availableVaults: Object.keys(config2.vaults || {}).map((id) => ({ id }))
+          defaultVault: serviceVaults2.resolve("ai", access.status().vaultIds),
+          availableVaults: serviceVaults2.status(access.status().vaultIds).availableVaults
         };
       }
       function ensureIdentity() {
@@ -74962,6 +77717,8 @@ var require_ai_lan = __commonJS({
         const root = config2.getVaultPath(vaultId);
         if (!root)
           throw error("NOT_FOUND", "Vault not found");
+        if (remoteRegistry.backendForPath(root))
+          throw error("UNAVAILABLE", "Remote vault requires asynchronous access");
         const resolvedRoot = fs2.realpathSync(root);
         const privateRoot = path2.resolve(dataDir);
         if (privateRoot === resolvedRoot || privateRoot.startsWith(resolvedRoot + path2.sep))
@@ -75223,6 +77980,15 @@ var require_ai_lan = __commonJS({
       }
       async function rpc(method, params, tokenHash, generation) {
         requireObject(params);
+        if (method !== "vaults" && params.vaultId === void 0) {
+          const vaultId = serviceVaults2.resolve("ai", access.status().vaultIds);
+          if (!vaultId)
+            throw error("NOT_FOUND", "No authorized default vault; activate an authorized vault or select an AI default");
+          params = { ...params, vaultId };
+        }
+        if (method !== "vaults" && remoteRegistry.backendForVaultId(params.vaultId)) {
+          return remoteTools.dispatch(method, params, tokenHash, generation);
+        }
         switch (method) {
           case "vaults":
             return Object.keys(config2.vaults || {}).filter((id) => access.allows(id) && config2.getVaultPath(id)).map((id) => ({ id, type: "obsidian-vault", readOnly: !access.allows(id, true) }));
@@ -75353,8 +78119,8 @@ var require_ai_lan = __commonJS({
           const result = await rpc(body.method, body.params || {}, tokenHash, generation);
           return send(res, 200, { result });
         } catch (err) {
-          const codes = { BAD_REQUEST: 400, NOT_FOUND: 404, FORBIDDEN: 403, UNAUTHORIZED: 401, INVALID_PAIRING: 401, PAIRING_EXPIRED: 410, RATE_LIMITED: 429, PAYLOAD_TOO_LARGE: 413, LIMIT_EXCEEDED: 413, CONFLICT: 409, METHOD_NOT_FOUND: 404, UNAVAILABLE: 503 };
-          return send(res, codes[err.code] || 500, { error: { code: err.code || "INTERNAL", message: codes[err.code] ? err.message : "Internal server error" } });
+          const codes = { BAD_REQUEST: 400, NOT_FOUND: 404, FORBIDDEN: 403, UNAUTHORIZED: 401, INVALID_PAIRING: 401, PAIRING_EXPIRED: 410, RATE_LIMITED: 429, PAYLOAD_TOO_LARGE: 413, LIMIT_EXCEEDED: 413, CONFLICT: 409, UNSUPPORTED: 422, METHOD_NOT_FOUND: 404, UNAVAILABLE: 503 };
+          return send(res, codes[err.code] || 500, { error: { code: err.code || "INTERNAL", message: codes[err.code] ? err.message : "Internal server error", ...err.committed === true ? { committed: true } : {} } });
         }
       }
       async function enable({ ips = [], port: requestedPort } = {}) {
@@ -75484,11 +78250,11 @@ var require_ai_lan = __commonJS({
 var require_ai_lan_admin = __commonJS({
   "apps/ignis-server/server/ai-lan-admin.js"(exports2, module2) {
     var { createAiLanService } = require_ai_lan();
-    function setupAiLan(app2, config2, serviceOverride) {
-      const service = serviceOverride || createAiLanService({ config: config2 });
+    function setupAiLan(app2, config2, serviceOverride, serviceVaults2) {
+      const service = serviceOverride || createAiLanService({ config: config2, serviceVaults: serviceVaults2 });
       function localOnly(req, res, next) {
         const ip = req.socket.remoteAddress;
-        if (req.headers.origin || !["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(ip)) {
+        if (req.headers.origin !== void 0 || !["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(ip)) {
           return res.status(403).json({ error: "Native local management only" });
         }
         res.setHeader("Cache-Control", "no-store");
@@ -75572,6 +78338,8 @@ var ANSI_YELLOW = "\x1B[33m";
 var ANSI_GREEN = "\x1B[32m";
 var ANSI_RESET = "\x1B[0m";
 var app = express();
+var { createServiceVaults, setupServiceVaults, redirectServiceVault } = require_service_vaults();
+var serviceVaults = createServiceVaults(config);
 app.use((req, res, next) => {
   const declared = Number(req.headers["content-length"]);
   if (Number.isFinite(declared) && declared > settings.get("maxBodyBytes")) {
@@ -75727,16 +78495,47 @@ app.use("/vault-files", (req, res, next) => {
     }
     return res.send(body);
   }
+  const remote = require_registry().backendForVaultId(vaultId);
+  if (remote) {
+    if (!resolved || req.method !== "GET" && req.method !== "HEAD") {
+      return res.sendStatus(resolved ? 405 : 403);
+    }
+    const relPath = path.relative(vaultPath, resolved).split(path.sep).join("/");
+    remote.openReadStream(relPath, {
+      range: req.headers.range,
+      ifRange: req.headers["if-range"],
+      ifNoneMatch: req.headers["if-none-match"]
+    }).then(({ status, headers, stream }) => {
+      res.status(status);
+      for (const header of ["content-length", "content-range", "accept-ranges", "etag", "last-modified", "cache-control"]) {
+        if (headers[header])
+          res.setHeader(header, headers[header]);
+      }
+      if (status === 200 || status === 206)
+        res.type(path.extname(resolved) || ".bin");
+      stream.on("error", () => res.destroy());
+      res.on("close", () => stream.destroy());
+      if (req.method === "HEAD") {
+        stream.destroy();
+        return res.end();
+      }
+      stream.pipe(res);
+    }).catch(next);
+    return;
+  }
   req.url = "/" + parts.slice(1).join("/");
   express.static(vaultPath)(req, res, next);
 });
-app.get(["/", "/index.html"], (req, res) => {
+app.get(["/", "/index.html"], redirectServiceVault(serviceVaults), (req, res) => {
   res.set("Content-Type", "text/html; charset=utf-8");
   res.set("Cache-Control", "no-cache");
   res.send(buildIndexHtml());
 });
 app.get("/favicon.png", (req, res) => {
   res.sendFile(path.join(REPO_ROOT, "images", "favicon.png"));
+});
+app.get("/manifest.webmanifest", (req, res) => {
+  res.sendFile(path.join(__dirname, "assets", "manifest.webmanifest"));
 });
 app.use((req, res, next) => {
   const cacheControl = cacheControlFor(req.path, !!req.query.v);
@@ -75766,6 +78565,21 @@ var server = app.listen(config.port, config.host, async () => {
     ...bundledPluginDirs.map((d) => d.bundledPluginId)
   ]);
   console.log(`[ignis] startup: migrate done +${Date.now() - tStart}ms`);
+  const remoteVaults2 = require_registry();
+  const remoteWatcher = require_remote_watcher();
+  for (const { vaultId, dir } of remoteVaults2.list()) {
+    const backend = remoteVaults2.backendForVaultId(vaultId);
+    if (!backend)
+      continue;
+    try {
+      remoteWatcher.start(vaultId, backend, {
+        intervalMs: Number(process.env.VITREUS_WEBDAV_POLL_MS) || void 0
+      }).catch((e) => console.warn(`[webdav] Could not seed poller for ${vaultId}:`, e.message));
+      console.log(`[webdav] Polling vault ${vaultId} (${dir}) for external changes`);
+    } catch (e) {
+      console.warn(`[webdav] Could not start poller for ${vaultId}:`, e.message);
+    }
+  }
   bootstrapCache.warmUp().catch((e) => console.warn("[bootstrap] warm-up error:", e.message));
 });
 var wss = setupWebSocket(server, {
@@ -75774,7 +78588,8 @@ var wss = setupWebSocket(server, {
 });
 vaultLifecycle.setWss(wss);
 require_lan_share().setupLanShare(app, wss);
-var aiLanService = require_ai_lan_admin().setupAiLan(app, config);
+var aiLanService = require_ai_lan_admin().setupAiLan(app, config, void 0, serviceVaults);
+setupServiceVaults(app, serviceVaults, () => aiLanService.status().access.vaultIds);
 var metadataChannel = createMetadataChannel(wss);
 registerCacheListeners({
   bootstrapCache,
