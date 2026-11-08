@@ -340,7 +340,11 @@ describe("utimes variants", () => {
 
     await fs.lutimes("link.md", 7, 8);
 
-    expect(d.transport.utimes).toHaveBeenCalledWith("link.md", 7000, 8000);
+    // utimes is deliberately not awaited by the adapter (see promises.js); the
+    // server touch is queued behind this path's writes.
+    await vi.waitFor(() =>
+      expect(d.transport.utimes).toHaveBeenCalledWith("link.md", 7000, 8000),
+    );
   });
 
   it("does not hold fs.promises.utimes for the round trip, yet still lands after the write", async () => {

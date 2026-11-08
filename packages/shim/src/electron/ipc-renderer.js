@@ -35,6 +35,24 @@ const DEFAULT_POLICY = {
   insider: true,
 };
 
+// Flat keys (1.13.x) plus the nested `policy` block (1.14/1.15).
+const FULL_POLICY = () => ({
+  ...DEFAULT_POLICY,
+  policy: {
+    plugins: true,
+    corePlugins: {},
+    communityPlugins: [],
+    privatePlugins: [],
+    themes: true,
+    snippets: true,
+    devTools: true,
+    insider: true,
+  },
+  status: "not managed",
+  source: "",
+  diagnostics: [],
+});
+
 const syncHandlers = {
   vault: () => window.__vaultConfig || { id: "default-vault", path: "/" },
   version: () => window.__obsidianVersion || "0.0.0",
@@ -51,11 +69,14 @@ const syncHandlers = {
   // 1.13.x freezes this for per-capability gates (see DEFAULT_POLICY); an
   // empty object blocks all community plugins. 1.12.x has no policy lookups at
   // all and was verified against null, so it keeps that shape.
-  policy: () =>
-    isObsidian113Plus() ? Object.assign({}, DEFAULT_POLICY) : null,
   // Unload guards: never block the tab from closing.
   "is-closing": () => false,
   "is-quitting": () => false,
+  // 1.14/1.15 read the nested `policy` shape; 1.13.x reads the flat keys, so one
+  // object carries both. 1.12.x has no policy lookup and keeps null.
+  policy: () => (isObsidian113Plus() ? Object.assign({}, FULL_POLICY()) : null),
+
+  "plugin-script-root": () => null,
 
   "file-url": () =>
     "/vault-files/" + encodeURIComponent(window.__currentVaultId || "") + "/",

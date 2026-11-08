@@ -119,7 +119,7 @@ async function pollOnce(vaultId, entry) {
     // A transient network failure must not reset the baseline, or the next
     // successful poll would report the whole vault as newly created.
     console.warn("[webdav] Poll failed for", vaultId + ":", e.message);
-    return { error: e.message, events: 0 };
+    return { error: "WebDAV poll failed", events: 0 }; // details stay in the server log
   }
 
   if (entry.stopped || !watcher.hasListeners(vaultId)) {
