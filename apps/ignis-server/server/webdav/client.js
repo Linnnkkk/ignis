@@ -197,7 +197,13 @@ function decodeEntities(text) {
     .replace(/&gt;/g, ">")
     .replace(/&quot;/g, '"')
     .replace(/&apos;/g, "'")
-    .replace(/&#(\d+);/g, (_, code) => String.fromCodePoint(Number(code)))
+    .replace(/&#(?:x([0-9a-f]+)|(\d+));/gi, (_, hex, decimal) => {
+      const code = hex ? parseInt(hex, 16) : Number(decimal);
+      if (code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff) || code === 0) {
+        throw new WebdavError("WebDAV XML contains an invalid character reference");
+      }
+      return String.fromCodePoint(code);
+    })
     .replace(/&amp;/g, "&");
 }
 
@@ -253,6 +259,11 @@ function propBlocks(block) {
 function parseMultistatus(xml) {
   const normalized = stripPrefixes(xml);
   const results = [];
+  if (!/<multistatus(?:\s[^>]*)?>[\s\S]*<\/multistatus\s*>\s*$/i.test(normalized) ||
+      (normalized.match(/<response(?:\s[^>]*)?>/gi) || []).length !==
+      (normalized.match(/<\/response\s*>/gi) || []).length) {
+    throw new WebdavError("WebDAV returned an incomplete multistatus response");
+  }
   const re = /<response(\s[^>]*)?>([\s\S]*?)<\/response>/gi;
   let match;
 
@@ -331,7 +342,8 @@ function toRelPath(href, basePath) {
     pathname = "/" + pathname;
   }
 
-  const base = basePath.endsWith("/") ? basePath.slice(0, -1) : basePath;
+  const decodedBase = safeDecode(basePath);
+  const base = decodedBase.endsWith("/") ? decodedBase.slice(0, -1) : decodedBase;
 
   if (base !== "" && pathname !== base && !pathname.startsWith(base + "/")) {
     return null;
@@ -351,7 +363,7 @@ function toRelPath(href, basePath) {
 
 function normalizeBasePath(vaultUrl) {
   const url = new URL(vaultUrl);
-  let pathname = safeDecode(url.pathname);
+  let pathname = url.pathname;
 
   if (!pathname.endsWith("/")) {
     pathname += "/";
@@ -500,6 +512,9 @@ async function scanTree(vaultUrl, options, session) {
     }
 
     const entries = parseMultistatus(res.body.toString("utf8"));
+    if (!entries.some((entry) => toRelPath(entry.href, basePath) === rel && entry.isDir)) {
+      throw new WebdavError("WebDAV 目录响应缺少自身，无法生成完整快照");
+    }
     const children = [];
 
     for (const entry of entries) {
@@ -583,6 +598,9 @@ async function scanTree(vaultUrl, options, session) {
 
       if (res.status === 207) {
         const entries = parseMultistatus(res.body.toString("utf8"));
+        if (!entries.some((entry) => toRelPath(entry.href, basePath) === "" && entry.isDir)) {
+          throw new WebdavError("WebDAV 目录响应缺少自身，无法生成完整快照");
+        }
 
         for (const entry of entries) {
           const rel = toRelPath(entry.href, basePath);
@@ -615,7 +633,37 @@ async function scanTree(vaultUrl, options, session) {
           acceptEntry(rel, entry);
         }
 
-        usedInfinity = true;
+        // A server can return 207 for infinity while silently limiting it to
+        // one level. Only probe the ambiguous flat case; a flat tree with
+        // empty directories is valid and must not be treated as unsupported.
+        const returned = new Set(entries.map((entry) => toRelPath(entry.href, basePath)).filter((rel) => rel !== null));
+        const rootDirs = entries.filter((entry) => {
+          const rel = toRelPath(entry.href, basePath);
+          return entry.isDir && rel && !rel.includes("/") && !isIgnored(rel);
+        });
+        if (depth === "auto" && rootDirs.length && ![...returned].some((rel) => rel.includes("/"))) {
+          for (const entry of rootDirs) {
+            const rel = toRelPath(entry.href, basePath);
+            const children = await listDirectory(rel);
+            if (children.some((child) => !isIgnored(child.rel) && !returned.has(child.rel))) {
+              session.infinityUnsupported = true;
+              break;
+            }
+          }
+        }
+        if (depth === "infinity" || !session.infinityUnsupported) {
+          usedInfinity = true;
+        } else {
+          // Discard the partial tree before the full depth-1 crawl.
+          for (const key of Object.keys(tree)) delete tree[key];
+          for (const key of Object.keys(dirMtimes)) delete dirMtimes[key];
+          for (const key of Object.keys(etags)) delete etags[key];
+          visited.clear();
+          visited.add("");
+          stats.directories = 0;
+          stats.files = 0;
+          stats.truncated = false;
+        }
       } else if (res.status === 401) {
         throw new WebdavError("WebDAV 认证失败（401）", 401);
       } else {
@@ -656,6 +704,7 @@ async function scanTree(vaultUrl, options, session) {
           }
 
           for (const child of result.children) {
+            if (isIgnored(child.rel)) continue;
             if (child.entry.isDir) {
               acceptEntry(child.rel, child.entry);
 

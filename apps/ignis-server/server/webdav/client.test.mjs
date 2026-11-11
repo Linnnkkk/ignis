@@ -193,6 +193,13 @@ describe("webdav tree crawl", () => {
     expect(result.tree[".obsidian/app.json"]).toBeUndefined();
   });
 
+  it("does not request ignored directories during a depth-1 crawl", async () => {
+    handle.requests.length = 0;
+    const result = await listTree(base, { ...creds, depth: "depth1", isIgnored: (rel) => rel.startsWith('.obsidian') });
+    expect(result.tree['.obsidian']).toBeUndefined();
+    expect(handle.requests.some((request) => request.rel === '.obsidian')).toBe(false);
+  });
+
   it("uses depth 1 requests and keeps concurrency bounded", async () => {
     handle.requests.length = 0;
     await listTree(base, Object.assign({ depth: "depth1", concurrency: 2 }, creds));
@@ -216,7 +223,7 @@ describe("webdav tree crawl", () => {
       if (req.url === "/offline/") return req.socket.destroy();
       if (req.url === "/forbidden/") return res.writeHead(403).end();
       if (req.url === "/dav/child/") return res.writeHead(500).end();
-      return res.writeHead(207).end('<multistatus><response><href>/dav/child/</href><propstat><prop><resourcetype><collection/></resourcetype></prop><status>HTTP/1.1 200 OK</status></propstat></response></multistatus>');
+      return res.writeHead(207).end('<multistatus><response><href>/dav/</href><propstat><prop><resourcetype><collection/></resourcetype></prop><status>HTTP/1.1 200 OK</status></propstat></response><response><href>/dav/child/</href><propstat><prop><resourcetype><collection/></resourcetype></prop><status>HTTP/1.1 200 OK</status></propstat></response></multistatus>');
     });
     await new Promise((resolve) => failing.listen(0, "127.0.0.1", resolve));
     const origin = `http://127.0.0.1:${failing.address().port}`;
@@ -242,6 +249,13 @@ describe("webdav tree crawl", () => {
 });
 
 describe("multistatus parsing", () => {
+  it("rejects incomplete envelopes and decodes hexadecimal entities", () => {
+    expect(() => parseMultistatus('<html>error</html>')).toThrow(WebdavError);
+    expect(() => parseMultistatus('<multistatus><response></multistatus>')).toThrow(WebdavError);
+    const xml = '<multistatus><response><href>/dav/&#x4E2D;.md</href><propstat><prop><resourcetype/></prop><status>HTTP/1.1 200 OK</status></propstat></response></multistatus>';
+    expect(toRelPath(parseMultistatus(xml)[0].href, '/dav/')).toBe('中.md');
+  });
+
   it("does not invent files from failed resources inside a 207 envelope", () => {
     const xml = '<D:multistatus xmlns:D="DAV:">' +
       '<D:response><D:href>/dav/gone.md</D:href><D:status>HTTP/1.1 404 Not Found</D:status></D:response>' +
@@ -295,6 +309,29 @@ describe("multistatus parsing", () => {
 });
 
 describe("crawl strategy", () => {
+  it("detects a silently shallow infinity response and keeps the decision for the session", async () => {
+    const requests = [];
+    const dir = (href) => `<response><href>${href}</href><propstat><prop><resourcetype><collection/></resourcetype></prop><status>HTTP/1.1 200 OK</status></propstat></response>`;
+    const file = '<response><href>/dav/folder/a.md</href><propstat><prop><resourcetype/></prop><status>HTTP/1.1 200 OK</status></propstat></response>';
+    const server = http.createServer((req, res) => {
+      requests.push([req.url, req.headers.depth]);
+      const body = req.url === '/dav/folder/' ? dir('/dav/folder/') + file : dir('/dav/') + dir('/dav/folder/');
+      res.writeHead(207).end('<multistatus>' + body + '</multistatus>');
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const url = `http://127.0.0.1:${server.address().port}/dav/`;
+      const session = {};
+      const first = await listTree(url, { session });
+      expect(first.stats.mode).toBe('depth1');
+      expect(first.tree['folder/a.md']).toBeTruthy();
+      const count = requests.length;
+      const second = await listTree(url, { session });
+      expect(second.tree['folder/a.md']).toBeTruthy();
+      expect(requests.slice(count).every(([, depth]) => depth === '1')).toBe(true);
+    } finally { server.close(); }
+  });
+
   it("prefers a single Infinity PROPFIND for the whole vault", async () => {
     handle.requests.length = 0;
     const result = await listTree(base, creds);
@@ -376,7 +413,7 @@ function mockPropfind(reply) {
     return req;
   });
 }
-const scanXml = '<multistatus><response><href>/dav/a.md</href><propstat><prop><resourcetype/><getcontentlength>3</getcontentlength></prop><status>HTTP/1.1 200 OK</status></propstat></response></multistatus>';
+const scanXml = '<multistatus><response><href>/dav/</href><propstat><prop><resourcetype><collection/></resourcetype></prop><status>HTTP/1.1 200 OK</status></propstat></response><response><href>/dav/a.md</href><propstat><prop><resourcetype/><getcontentlength>3</getcontentlength></prop><status>HTTP/1.1 200 OK</status></propstat></response></multistatus>';
 const mockBase = "http://mock.invalid/dav/";
 
 describe("session tree scans", () => {

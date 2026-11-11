@@ -34736,7 +34736,13 @@ var require_client = __commonJS({
       return xml.replace(/<(\/?)[A-Za-z0-9_.-]+:/g, "<$1");
     }
     function decodeEntities(text) {
-      return text.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&#(\d+);/g, (_2, code) => String.fromCodePoint(Number(code))).replace(/&amp;/g, "&");
+      return text.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&#(?:x([0-9a-f]+)|(\d+));/gi, (_2, hex, decimal) => {
+        const code = hex ? parseInt(hex, 16) : Number(decimal);
+        if (code > 1114111 || code >= 55296 && code <= 57343 || code === 0) {
+          throw new WebdavError("WebDAV XML contains an invalid character reference");
+        }
+        return String.fromCodePoint(code);
+      }).replace(/&amp;/g, "&");
     }
     function safeDecode(value) {
       try {
@@ -34777,6 +34783,9 @@ var require_client = __commonJS({
     function parseMultistatus(xml) {
       const normalized = stripPrefixes(xml);
       const results = [];
+      if (!/<multistatus(?:\s[^>]*)?>[\s\S]*<\/multistatus\s*>\s*$/i.test(normalized) || (normalized.match(/<response(?:\s[^>]*)?>/gi) || []).length !== (normalized.match(/<\/response\s*>/gi) || []).length) {
+        throw new WebdavError("WebDAV returned an incomplete multistatus response");
+      }
       const re = /<response(\s[^>]*)?>([\s\S]*?)<\/response>/gi;
       let match;
       while ((match = re.exec(normalized)) !== null) {
@@ -34838,7 +34847,8 @@ var require_client = __commonJS({
       if (!pathname.startsWith("/")) {
         pathname = "/" + pathname;
       }
-      const base = basePath.endsWith("/") ? basePath.slice(0, -1) : basePath;
+      const decodedBase = safeDecode(basePath);
+      const base = decodedBase.endsWith("/") ? decodedBase.slice(0, -1) : decodedBase;
       if (base !== "" && pathname !== base && !pathname.startsWith(base + "/")) {
         return null;
       }
@@ -34851,7 +34861,7 @@ var require_client = __commonJS({
     }
     function normalizeBasePath(vaultUrl) {
       const url = new URL2(vaultUrl);
-      let pathname = safeDecode(url.pathname);
+      let pathname = url.pathname;
       if (!pathname.endsWith("/")) {
         pathname += "/";
       }
@@ -34966,6 +34976,9 @@ var require_client = __commonJS({
           throw new WebdavError("WebDAV \u76EE\u5F55\u8BFB\u53D6\u5931\u8D25\uFF08HTTP " + res.status + "\uFF09", res.status);
         }
         const entries = parseMultistatus(res.body.toString("utf8"));
+        if (!entries.some((entry) => toRelPath(entry.href, basePath) === rel && entry.isDir)) {
+          throw new WebdavError("WebDAV \u76EE\u5F55\u54CD\u5E94\u7F3A\u5C11\u81EA\u8EAB\uFF0C\u65E0\u6CD5\u751F\u6210\u5B8C\u6574\u5FEB\u7167");
+        }
         const children = [];
         for (const entry of entries) {
           const childRel = toRelPath(entry.href, basePath);
@@ -35023,6 +35036,9 @@ var require_client = __commonJS({
           stats.requests += 1;
           if (res.status === 207) {
             const entries = parseMultistatus(res.body.toString("utf8"));
+            if (!entries.some((entry) => toRelPath(entry.href, basePath) === "" && entry.isDir)) {
+              throw new WebdavError("WebDAV \u76EE\u5F55\u54CD\u5E94\u7F3A\u5C11\u81EA\u8EAB\uFF0C\u65E0\u6CD5\u751F\u6210\u5B8C\u6574\u5FEB\u7167");
+            }
             for (const entry of entries) {
               const rel = toRelPath(entry.href, basePath);
               if (rel === null || rel === "") {
@@ -35045,7 +35061,36 @@ var require_client = __commonJS({
               visited.add(rel);
               acceptEntry(rel, entry);
             }
-            usedInfinity = true;
+            const returned = new Set(entries.map((entry) => toRelPath(entry.href, basePath)).filter((rel) => rel !== null));
+            const rootDirs = entries.filter((entry) => {
+              const rel = toRelPath(entry.href, basePath);
+              return entry.isDir && rel && !rel.includes("/") && !isIgnored(rel);
+            });
+            if (depth === "auto" && rootDirs.length && ![...returned].some((rel) => rel.includes("/"))) {
+              for (const entry of rootDirs) {
+                const rel = toRelPath(entry.href, basePath);
+                const children = await listDirectory(rel);
+                if (children.some((child) => !isIgnored(child.rel) && !returned.has(child.rel))) {
+                  session.infinityUnsupported = true;
+                  break;
+                }
+              }
+            }
+            if (depth === "infinity" || !session.infinityUnsupported) {
+              usedInfinity = true;
+            } else {
+              for (const key of Object.keys(tree))
+                delete tree[key];
+              for (const key of Object.keys(dirMtimes))
+                delete dirMtimes[key];
+              for (const key of Object.keys(etags))
+                delete etags[key];
+              visited.clear();
+              visited.add("");
+              stats.directories = 0;
+              stats.files = 0;
+              stats.truncated = false;
+            }
           } else if (res.status === 401) {
             throw new WebdavError("WebDAV \u8BA4\u8BC1\u5931\u8D25\uFF08401\uFF09", 401);
           } else {
@@ -35079,6 +35124,8 @@ var require_client = __commonJS({
                 tree[result.rel] = { type: "directory" };
               }
               for (const child of result.children) {
+                if (isIgnored(child.rel))
+                  continue;
                 if (child.entry.isDir) {
                   acceptEntry(child.rel, child.entry);
                   if (!visited.has(child.rel)) {
