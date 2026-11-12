@@ -166,6 +166,8 @@ async function crawlVaultTree(vaultId, vaultPath) {
   const tree = {};
   const dirMtimes = {};
   const ignored = (rel) => {
+    // Match routes/fs.js: root .trash and all its descendants are always tracked.
+    if (rel === ".trash" || rel.startsWith(".trash/")) return false;
     const segments = rel.split("/");
     return segments.some((_, i) => watcher.isIgnoredPath(segments.slice(0, i + 1).join("/")));
   };

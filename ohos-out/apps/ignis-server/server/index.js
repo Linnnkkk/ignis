@@ -44233,6 +44233,8 @@ var require_crawl = __commonJS({
       const tree = {};
       const dirMtimes = {};
       const ignored = (rel) => {
+        if (rel === ".trash" || rel.startsWith(".trash/"))
+          return false;
         const segments = rel.split("/");
         return segments.some((_2, i) => watcher2.isIgnoredPath(segments.slice(0, i + 1).join("/")));
       };

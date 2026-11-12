@@ -16,6 +16,7 @@ fs.mkdirSync(vaultDir, { recursive: true });
 const config = require("../config");
 config.refreshVaults();
 const bootstrapCache = require("./index");
+const remoteVaults = require("../webdav/registry");
 const { watcher, writeCoalescer } = require("@ignis/server-core");
 
 const seed = (relPath, content) => {
@@ -115,6 +116,59 @@ describe("a crawl under a configured ignore list", () => {
 
     expect(result.drifted).toBe(false);
     expect(await build()).toBe(entry);
+  });
+});
+
+describe("a remote crawl under the default ignore list", () => {
+  it("tracks root trash and all its descendants while excluding other ignored paths", async () => {
+    watcher.configure({
+      ignoredPaths: [".git", ".trash", "node_modules", "@eaDir", "#recycle"],
+    });
+
+    const tree = {
+      ".trash": { type: "directory" },
+      ".trash/deleted.md": { type: "file", size: 1, mtime: 1 },
+      ".trash/.git": { type: "directory" },
+      ".trash/.git/deleted.md": { type: "file", size: 1, mtime: 1 },
+      ".trash/node_modules": { type: "directory" },
+      ".trash/node_modules/deleted.md": { type: "file", size: 1, mtime: 1 },
+      "notes": { type: "directory" },
+      "notes/kept.md": { type: "file", size: 1, mtime: 1 },
+    };
+    const dirMtimes = { "": 10, ".trash": 11, ".trash/.git": 12,
+      ".trash/node_modules": 13, notes: 14 };
+    const excluded = [".git", "node_modules", "@eaDir", "#recycle",
+      "notes/.trash", "notes/@eaDir"];
+    for (const rel of excluded) {
+      tree[rel] = { type: "directory" };
+      tree[`${rel}/hidden.md`] = { type: "file", size: 1, mtime: 1 };
+      dirMtimes[rel] = 20;
+    }
+    // A similarly named directory is not part of the root trash exception.
+    tree[".trash-backup/.git/hidden.md"] = { type: "file", size: 1, mtime: 1 };
+    dirMtimes[".trash-backup/.git"] = 21;
+    const listTree = vi.fn().mockResolvedValue({ tree, dirMtimes });
+    vi.spyOn(remoteVaults, "backendForPath").mockReturnValue({
+      rel: "", backend: { listTree },
+    });
+
+    const entry = await build();
+
+    for (const rel of [".trash", ".trash/deleted.md", ".trash/.git",
+      ".trash/.git/deleted.md", ".trash/node_modules",
+      ".trash/node_modules/deleted.md", "notes", "notes/kept.md"]) {
+      expect(entry.response.tree[rel]).toEqual(tree[rel]);
+    }
+    expect(entry.dirMtimes).toEqual({
+      "": 10, ".trash": 11, ".trash/.git": 12,
+      ".trash/node_modules": 13, notes: 14,
+    });
+    for (const rel of excluded) {
+      expect(entry.response.tree[rel]).toBeUndefined();
+      expect(entry.response.tree[`${rel}/hidden.md`]).toBeUndefined();
+    }
+    expect(entry.response.tree[".trash-backup/.git/hidden.md"]).toBeUndefined();
+    expect(listTree).toHaveBeenCalledTimes(1);
   });
 });
 
