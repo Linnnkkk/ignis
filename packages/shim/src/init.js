@@ -16,6 +16,7 @@ import { initNativeMenuGuard } from "./guards/native-menu-guard.js";
 import { initSettingsWindowGuard } from "./guards/settings-window-guard.js";
 import { initSpellcheckGuard } from "./guards/spellcheck-guard.js";
 import { initPopoutGuard } from "./guards/popout-guard.js";
+import { initPluginCompat } from "./plugin-compat.js";
 
 let bootstrapVirtualPlugins = [];
 
@@ -304,6 +305,7 @@ export function initialize() {
     const patched = text.replace("new Int32Array(new SharedArrayBuffer(4))", "new Int32Array(new ArrayBuffer(4))");
     return typeof data === "string" ? patched : new TextEncoder().encode(patched);
   });
+  initPluginCompat();
   resolveVaultId();
 
   const bootstrap = fetchBootstrap();
