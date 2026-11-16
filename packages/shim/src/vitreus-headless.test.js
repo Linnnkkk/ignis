@@ -51,6 +51,10 @@ describe("render registry", () => {
     expect(window.__vtRenderReg.exts).toEqual({ mm: ["mind"], km: ["mind"] });
   });
 
+  it("treats * as headless with all plugins", () => {
+    expect(headlessPlugins("?vtHeadless=*")).toBe("*");
+  });
+
   it("parses the headless plugin list", () => {
     expect(headlessPlugins("?vault=a")).toBeNull();
     expect(headlessPlugins("?vtHeadless=")).toEqual([]);

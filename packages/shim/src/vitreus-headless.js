@@ -25,6 +25,13 @@ export const RENDER_REGISTRY_SUFFIX = "\n;" + MARKER + "(function(){try{" +
   "P.registerExtensions=function(exts,type){var id=this.manifest&&this.manifest.id;" +
   "if(id&&Array.isArray(exts)){exts.forEach(function(x){var l=reg.exts[x]=reg.exts[x]||[];if(l.indexOf(id)<0)l.push(id);});}" +
   "return rx.apply(this,arguments);};" +
+  // 插件直接调 app.viewRegistry.registerExtensions 时，从调用栈（插件代码的 sourceURL 是 plugin:<id>）认出是谁
+  "var VR=window.app&&window.app.viewRegistry;if(VR&&!VR.__vtHooked&&typeof VR.registerExtensions===\"function\"){" +
+  "var vx=VR.registerExtensions;Object.defineProperty(VR,\"__vtHooked\",{value:true});" +
+  "VR.registerExtensions=function(exts){try{var st=String(new Error().stack||\"\").split(\"\\n\").slice(2).join(\"\\n\");" +
+  "var m=/plugin:([A-Za-z0-9._-]+):/.exec(st);" +
+  "if(m&&Array.isArray(exts)){exts.forEach(function(x){var l=reg.exts[x]=reg.exts[x]||[];if(l.indexOf(m[1])<0)l.push(m[1]);});}}catch(e){}" +
+  "return vx.apply(this,arguments);};}" +
   "Object.defineProperty(P,\"__vtRenderReg\",{value:true});" +
   "P.registerMarkdownCodeBlockProcessor=function(lang,handler,order){var id=this.manifest&&this.manifest.id;" +
   "if(!id||typeof handler!==\"function\")return cb.apply(this,arguments);" +
@@ -45,10 +52,11 @@ export function appendRenderRegistry(text) {
   return text + RENDER_REGISTRY_SUFFIX;
 }
 
-// null = 普通实例；数组 = 隐藏实例要加载的插件 id（可为空）
+// null = 普通实例；数组 = 隐藏实例要加载的插件 id（可为空）；"*" = 隐藏实例但照常加载全部启用的插件
 export function headlessPlugins(search) {
   const raw = new URLSearchParams(search || "").get("vtHeadless");
   if (raw === null) return null;
+  if (raw.trim() === "*") return "*";
   return raw.split(",").map((s) => s.trim()).filter((s) => /^[A-Za-z0-9._-]+$/.test(s));
 }
 
@@ -72,5 +80,6 @@ export function initVitreusHeadless(search = typeof location !== "undefined" ? l
   if (headless === null) return;
   const ids = headless;
   window.__vtHeadless = ids;
+  if (ids === "*") return;
   registerReadTransform((path) => COMMUNITY_PLUGINS.test(path), textTransform(() => JSON.stringify(ids)));
 }
