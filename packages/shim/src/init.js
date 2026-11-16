@@ -17,6 +17,7 @@ import { initSettingsWindowGuard } from "./guards/settings-window-guard.js";
 import { initSpellcheckGuard } from "./guards/spellcheck-guard.js";
 import { initPopoutGuard } from "./guards/popout-guard.js";
 import { initPluginCompat } from "./plugin-compat.js";
+import { initVitreusHeadless } from "./vitreus-headless.js";
 
 let bootstrapVirtualPlugins = [];
 
@@ -306,6 +307,7 @@ export function initialize() {
     return typeof data === "string" ? patched : new TextEncoder().encode(patched);
   });
   initPluginCompat();
+  initVitreusHeadless();
   resolveVaultId();
 
   const bootstrap = fetchBootstrap();

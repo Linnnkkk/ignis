@@ -1,3 +1,4 @@
+import { isHeadless, HEADLESS_HEADER } from "../vitreus-headless.js";
 const API_BASE = "/api/fs";
 
 function normPath(p) {
@@ -99,6 +100,10 @@ async function request(method, endpoint, params = {}, { accept, headers }) {
     options.headers = { ...options.headers, ...headers };
   }
 
+  if (isHeadless()) {
+    options.headers = { ...options.headers, [HEADLESS_HEADER]: "1" };
+  }
+
   const bodyBytes = options.body
     ? new TextEncoder().encode(options.body).length
     : 0;
@@ -177,6 +182,10 @@ function requestSync(
 
   if (binaryResponse) {
     xhr.overrideMimeType("text/plain; charset=x-user-defined");
+  }
+
+  if (isHeadless()) {
+    xhr.setRequestHeader(HEADLESS_HEADER, "1");
   }
 
   if (method !== "GET" && method !== "DELETE") {

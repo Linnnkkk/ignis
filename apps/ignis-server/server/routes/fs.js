@@ -34,6 +34,42 @@ writeCoalescer.setFs(fs);
 
 const router = express.Router();
 
+// Vitreus 隐藏实例（速记/卡片浮层里不可见的精简 Obsidian）：只许它写笔记，
+// 对 .obsidian/ 的写入一律回成功但不落盘，避免它的工作区/插件列表覆盖主 App 与其他设备的配置。
+const HEADLESS_HEADER = "x-vitreus-headless";
+const HEADLESS_WRITES = new Set([
+  "POST /writeFile", "POST /writeFileChunk", "POST /appendFile", "POST /mkdir", "POST /rename",
+  "POST /copyFile", "POST /utimes", "DELETE /unlink", "DELETE /rmdir", "DELETE /rm",
+]);
+function isConfigPath(p) {
+  if (typeof p !== "string") return false;
+  const rel = p.replace(/\\/g, "/").replace(/^\/+/, "");
+  return rel === ".obsidian" || rel.startsWith(".obsidian/");
+}
+function headlessConfigWrite(req) {
+  if (req.get(HEADLESS_HEADER) !== "1" || !HEADLESS_WRITES.has(req.method + " " + req.path)) return false;
+  const b = req.body || {};
+  const q = req.query || {};
+  return [b.path, q.path, b.oldPath, b.newPath, b.src, b.dest].some(isConfigPath);
+}
+router.use((req, res, next) => {
+  if (!headlessConfigWrite(req)) return next();
+  if (req.path === "/writeFile") {
+    const content = typeof req.body.content === "string" ? req.body.content : "";
+    const size = Buffer.byteLength(content, req.body.base64 ? "base64" : "utf-8");
+    return res.json({ ok: true, mtime: Date.now(), size });
+  }
+  if (req.path === "/utimes") {
+    const mtime = Number(req.body.mtime) || Date.now();
+    return res.json({ type: "file", mtime, ctime: mtime });
+  }
+  if (req.path === "/writeFileChunk" && req.body.action === "start") {
+    return res.json({ ok: true, id: "vitreus-headless-discard" });
+  }
+  return res.json({ ok: true });
+});
+router._headlessConfigWrite = headlessConfigWrite;
+
 // Resolve the vault root for a request. Reads vault ID from query or body.
 function getVaultRoot(req, res) {
   const vaultId = req.query.vault || req.body?.vault || config.defaultVaultId;
