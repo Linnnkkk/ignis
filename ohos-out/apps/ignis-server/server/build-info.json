@@ -1,8 +1,8 @@
 {
   "semver": "0.9.0",
-  "build": "mod.6",
-  "version": "0.9.0-mod.6",
+  "build": "mod.7",
+  "version": "0.9.0-mod.7",
   "upstream": "0.9.0",
   "fork": "mod",
-  "forkRevision": 6
+  "forkRevision": 7
 }

@@ -25,7 +25,7 @@ const {
   supersedePendingSubtree,
 } = writeCoalescer;
 const bootstrapCache = require("../cache");
-const { backendForPath } = require("../webdav/registry");
+const { backendForPath, backendForVaultId } = require("../webdav/registry");
 const { runBackgroundRead } = require("../webdav/background-reads");
 
 // Coalesced writes must travel the same dispatcher as the routes, otherwise a
@@ -808,6 +808,15 @@ router.get("/tree", async (req, res) => {
   }
 
   try {
+    // Vitreus widget picker: ?fresh=1 on a WebDAV vault lists the server now.
+    // The cached tree only follows remote changes while an Obsidian page polls.
+    const remote = req.query.fresh === "1" ? backendForVaultId(req._vaultId) : null;
+    if (remote) {
+      const listed = await remote.listTree();
+      res.setHeader("Cache-Control", "no-store");
+      return res.json(listed.tree);
+    }
+
     // grab the tree from the bootstrap cache.
     const entry = await bootstrapCache.getOrBuild(req._vaultId);
 

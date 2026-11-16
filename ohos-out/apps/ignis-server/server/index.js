@@ -70959,7 +70959,7 @@ var require_fs = __commonJS({
       supersedePendingSubtree
     } = writeCoalescer2;
     var bootstrapCache2 = require_cache();
-    var { backendForPath } = require_registry();
+    var { backendForPath, backendForVaultId } = require_registry();
     var { runBackgroundRead } = require_background_reads();
     writeCoalescer2.setFs(fs2);
     var router = express2.Router();
@@ -71561,6 +71561,12 @@ var require_fs = __commonJS({
         return;
       }
       try {
+        const remote = req.query.fresh === "1" ? backendForVaultId(req._vaultId) : null;
+        if (remote) {
+          const listed = await remote.listTree();
+          res.setHeader("Cache-Control", "no-store");
+          return res.json(listed.tree);
+        }
         const entry = await bootstrapCache2.getOrBuild(req._vaultId);
         if (!entry) {
           return res.status(404).json({ error: "Vault not found", code: "ENOVAULT" });
