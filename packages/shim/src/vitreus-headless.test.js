@@ -5,6 +5,7 @@ function freshPlugin() {
   return class Plugin {
     registerMarkdownCodeBlockProcessor(lang, fn) { this.blocks = (this.blocks || []).concat(lang); return fn; }
     registerMarkdownPostProcessor(fn) { this.posts = (this.posts || []).concat(fn); return fn; }
+    registerExtensions(exts) { this.exts = exts; }
   };
 }
 
@@ -43,6 +44,11 @@ describe("render registry", () => {
     wrapped({ innerHTML: "= x" });
     expect([...window.__vtLearn]).toEqual(["inline"]);
     expect(window.__vtRenderReg.post.inline).toBe(1);
+  });
+
+  it("records file extensions plugins register", () => {
+    load("mind", "module.exports = class extends require('obsidian').Plugin { onload() { this.registerExtensions(['mm','km'], 'mind-view'); } };");
+    expect(window.__vtRenderReg.exts).toEqual({ mm: ["mind"], km: ["mind"] });
   });
 
   it("parses the headless plugin list", () => {

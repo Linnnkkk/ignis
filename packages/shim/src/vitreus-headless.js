@@ -4,6 +4,7 @@
 //    代码块处理器（语言 → 插件）与通用后处理器。追加在末尾而不是开头：开头插入语句会让
 //    插件自己的 "use strict" 失效。main.js 求值完、onload 之前这段代码已经执行，
 //    所以插件在 onload 里的注册都能记到。
+//    也记录插件注册的文件后缀（registerExtensions：后缀 → 插件），别的格式的文件靠它找到对应插件。
 //    window.__vtLearn 为 Set 时（渲染卡片快照期间），被调用的代码块处理器、在同步执行期间
 //    真改动了 DOM 的通用后处理器所属插件会被加进去（含嵌入笔记），即「渲染这篇笔记需要的插件」。
 //    异步处理器等 Promise 完成时别的插件可能已改过同一元素，无法归属，只看同步部分。
@@ -19,8 +20,11 @@ const MARKER = "/* vitreus-render-registry */";
 
 export const RENDER_REGISTRY_SUFFIX = "\n;" + MARKER + "(function(){try{" +
   "var O=require(\"obsidian\"),P=O&&O.Plugin&&O.Plugin.prototype;if(!P||P.__vtRenderReg)return;" +
-  "var reg=window.__vtRenderReg=window.__vtRenderReg||{blocks:{},post:{}};" +
-  "var cb=P.registerMarkdownCodeBlockProcessor,pp=P.registerMarkdownPostProcessor;" +
+  "var reg=window.__vtRenderReg=window.__vtRenderReg||{blocks:{},post:{},exts:{}};" +
+  "var cb=P.registerMarkdownCodeBlockProcessor,pp=P.registerMarkdownPostProcessor,rx=P.registerExtensions;" +
+  "P.registerExtensions=function(exts,type){var id=this.manifest&&this.manifest.id;" +
+  "if(id&&Array.isArray(exts)){exts.forEach(function(x){var l=reg.exts[x]=reg.exts[x]||[];if(l.indexOf(id)<0)l.push(id);});}" +
+  "return rx.apply(this,arguments);};" +
   "Object.defineProperty(P,\"__vtRenderReg\",{value:true});" +
   "P.registerMarkdownCodeBlockProcessor=function(lang,handler,order){var id=this.manifest&&this.manifest.id;" +
   "if(!id||typeof handler!==\"function\")return cb.apply(this,arguments);" +
