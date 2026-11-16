@@ -4,7 +4,9 @@
 //    代码块处理器（语言 → 插件）与通用后处理器。追加在末尾而不是开头：开头插入语句会让
 //    插件自己的 "use strict" 失效。main.js 求值完、onload 之前这段代码已经执行，
 //    所以插件在 onload 里的注册都能记到。
-//    window.__vtLearn 为 Set 时（渲染卡片快照期间），通用后处理器真改动了 DOM 的插件会被加进去。
+//    window.__vtLearn 为 Set 时（渲染卡片快照期间），被调用的代码块处理器、在同步执行期间
+//    真改动了 DOM 的通用后处理器所属插件会被加进去（含嵌入笔记），即「渲染这篇笔记需要的插件」。
+//    异步处理器等 Promise 完成时别的插件可能已改过同一元素，无法归属，只看同步部分。
 // 2) 隐藏实例（URL 带 vtHeadless=插件1,插件2）：Vitreus 在速记/配置浮层里起的不可见 Obsidian。
 //    只加载指定的社区插件；请求带 X-Vitreus-Headless 头，服务端据此丢弃对 .obsidian/ 的写入，
 //    避免和主 App、其他设备的配置互相覆盖。
@@ -20,14 +22,17 @@ export const RENDER_REGISTRY_SUFFIX = "\n;" + MARKER + "(function(){try{" +
   "var reg=window.__vtRenderReg=window.__vtRenderReg||{blocks:{},post:{}};" +
   "var cb=P.registerMarkdownCodeBlockProcessor,pp=P.registerMarkdownPostProcessor;" +
   "Object.defineProperty(P,\"__vtRenderReg\",{value:true});" +
-  "P.registerMarkdownCodeBlockProcessor=function(lang){var id=this.manifest&&this.manifest.id;" +
-  "if(id){var l=reg.blocks[lang]=reg.blocks[lang]||[];if(l.indexOf(id)<0)l.push(id);}return cb.apply(this,arguments);};" +
+  "P.registerMarkdownCodeBlockProcessor=function(lang,handler,order){var id=this.manifest&&this.manifest.id;" +
+  "if(!id||typeof handler!==\"function\")return cb.apply(this,arguments);" +
+  "var l=reg.blocks[lang]=reg.blocks[lang]||[];if(l.indexOf(id)<0)l.push(id);" +
+  "var h=function(){var L=window.__vtLearn;if(L)L.add(id);return handler.apply(this,arguments);};" +
+  "return cb.call(this,lang,h,order);};" +
   "P.registerMarkdownPostProcessor=function(fn,order){var id=this.manifest&&this.manifest.id;" +
   "if(!id||typeof fn!==\"function\")return pp.apply(this,arguments);reg.post[id]=(reg.post[id]||0)+1;" +
   "var w=function(el){var L=window.__vtLearn;if(!L||!el)return fn.apply(this,arguments);" +
   "var before=el.innerHTML,chk=function(){if(el.innerHTML!==before)L.add(id);};" +
   "var r=fn.apply(this,arguments);" +
-  "if(r&&typeof r.then===\"function\"){r.then(chk,chk);}else{chk();}setTimeout(chk,300);return r;};" +
+  "chk();return r;};" +
   "for(var k in fn){w[k]=fn[k];}return pp.call(this,w,order);};" +
   "}catch(e){console.log(\"[vt] render-registry \"+e);}})();\n";
 

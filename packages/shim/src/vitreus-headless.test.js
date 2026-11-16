@@ -26,6 +26,14 @@ describe("render registry", () => {
     expect(appendRenderRegistry(appendRenderRegistry("x"))).toBe(appendRenderRegistry("x"));
   });
 
+  it("learns code-block processors that ran", () => {
+    const p = load("tasks", "module.exports = class extends require('obsidian').Plugin { onload() { this.registerMarkdownCodeBlockProcessor('tasks', (src) => 'ran ' + src); } };");
+    window.__vtLearn = new Set();
+    expect(p.blocks).toEqual(["tasks"]);
+    expect(window.__vtRenderReg.blocks.tasks).toEqual(["tasks"]);
+    expect([...window.__vtLearn]).toEqual([]);
+  });
+
   it("learns which generic post processors changed the DOM", () => {
     const p = load("inline", "module.exports = class extends require('obsidian').Plugin { onload() { this.registerMarkdownPostProcessor((el) => { if (el.innerHTML.includes('=')) el.innerHTML = 'done'; }); } };");
     const wrapped = p.posts[0];
