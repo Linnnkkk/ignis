@@ -107,9 +107,11 @@ describe("Buffer helpers", () => {
     expect(Buffer.allocUnsafeSlow(2).toString("hex")).toBe("0000");
   });
 
-  it("reports any Uint8Array as a buffer", () => {
-    expect(Buffer.isBuffer(Buffer.from("test"))).toBe(true);
-    expect(Buffer.isBuffer(new Uint8Array(1))).toBe(true);
+  it("distinguishes Buffers and their views from plain Uint8Arrays", () => {
+    const buffer = Buffer.from("test");
+    expect(Buffer.isBuffer(buffer)).toBe(true);
+    expect(Buffer.isBuffer(buffer.subarray(1))).toBe(true);
+    expect(Buffer.isBuffer(new Uint8Array(buffer))).toBe(false);
     expect(Buffer.isBuffer("test")).toBe(false);
   });
 

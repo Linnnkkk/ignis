@@ -136,7 +136,8 @@ export function installBuffer() {
       return result;
     },
     isBuffer: function (obj) {
-      return obj instanceof Uint8Array;
+      // Libraries use this check to select Buffer-specific decoding behavior.
+      return obj instanceof BufferShim;
     },
     byteLength: function (str, encoding) {
       const enc = normalizeEncoding(encoding);
