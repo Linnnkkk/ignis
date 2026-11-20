@@ -155,6 +155,70 @@ describe("enabled plugin ids versus folder names", () => {
 });
 
 describe("prefetchVaultContent slicing", () => {
+  it("keeps WebDAV boot assets and skips 4,000 optional reads in a 5,000-note vault", async () => {
+    const listPath = ".obsidian/community-plugins.json";
+    const appPath = ".obsidian/app.json";
+    const installed = ["EnabledFolder", "DisabledFolder"];
+    const names = ["manifest.json", "main.js", "styles.css", "data.json"];
+    const bodies = new Map([
+      [listPath, '["enabled"]'],
+      [appPath, '{"showLineNumber":true}'],
+    ]);
+    for (const folder of installed) {
+      const id = folder === "EnabledFolder" ? "enabled" : "disabled";
+      for (const name of names) {
+        const body = name === "manifest.json" ? JSON.stringify({ id })
+          : name === "main.js" ? "x".repeat(12 * MB) : "{}";
+        bodies.set(`.obsidian/plugins/${folder}/${name}`, body);
+      }
+    }
+    const noteBody = "# Note\n".padEnd(4096, "x");
+    const entries = Object.fromEntries([
+      ...Array.from(bodies, ([path, body]) => [path, { type: "file", size: body.length }]),
+      ...Array.from({ length: 5000 }, (_, i) => [`notes/${Math.floor(i / 100)}/${i}.md`, { type: "file", size: noteBody.length }]),
+    ]);
+
+    async function measure(remote) {
+      const critical = [];
+      const background = { calls: 0, files: 0, bytes: 0 };
+      globalThis.fetch = vi.fn(async (url, init) => {
+        if (url !== "/api/fs/batch-read") {
+          const path = new URL(url, "http://test").searchParams.get("path");
+          critical.push(path);
+          return { ok: true, status: 200, headers: { get: () => "" }, text: async () => bodies.get(path) };
+        }
+        const request = JSON.parse(init.body);
+        const files = Object.fromEntries(request.paths.map(path => [path, bodies.get(path) ?? noteBody]));
+        if (request.background) {
+          background.calls++;
+          background.files += request.paths.length;
+          background.bytes += Object.values(files).reduce((total, body) => total + body.length, 0);
+        } else {
+          critical.push(...request.paths);
+        }
+        return { ok: true, json: async () => ({ files }) };
+      });
+      const cache = makeCache();
+      const { priority, bulk } = prefetchVaultContent("v", entries, cache, { enabledPluginsOnly: true, remote });
+      await priority;
+      expect(cache.store.get(".obsidian/plugins/EnabledFolder/main.js")).toBe(bodies.get(".obsidian/plugins/EnabledFolder/main.js"));
+      await bulk;
+      return { critical: critical.sort(), background };
+    }
+
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const local = await measure(false);
+    const remote = await measure(true);
+    expect(remote.critical).toEqual([
+      listPath, appPath,
+      ...names.map(name => `.obsidian/plugins/EnabledFolder/${name}`),
+      ".obsidian/plugins/DisabledFolder/manifest.json",
+    ].sort());
+    expect(remote.critical).toEqual(local.critical);
+    expect(local.background).toEqual({ calls: 1000, files: 4000, bytes: 16_384_000 });
+    expect(remote.background).toEqual({ calls: 0, files: 0, bytes: 0 });
+  });
+
   it("fetches the priority slice before the bulk slice", async () => {
     const result = prefetchVaultContent("v", tree, makeCache());
     await result.bulk;

@@ -85,6 +85,17 @@ afterAll(() => {
 });
 
 describe("remote crawl failures", () => {
+  it("uses the persisted tree when an early rate limit prevents warm startup", async () => {
+    const retryAt = Date.now() + 60000;
+    const listTree = vi.fn().mockRejectedValue(Object.assign(new Error("limited"), { retryAt }));
+    const snapshotListing = vi.fn(() => ({ tree: { "cached.md": { type: "file", size: 1 } }, dirMtimes: {} }));
+    vi.spyOn(remoteVaults, "backendForPath").mockReturnValue({ rel: "", backend: { listTree, snapshotListing, canServeSnapshot: () => true } });
+    const entry = await bootstrapCache.getOrBuild(VAULT_ID);
+    expect(entry.response.tree["cached.md"]).toBeDefined();
+    expect(snapshotListing).toHaveBeenCalledTimes(1);
+    expect(listTree).toHaveBeenCalledTimes(1);
+  });
+
   it("rejects failed or truncated snapshots without replacing a prior entry", async () => {
     const listTree = vi.fn().mockRejectedValueOnce(new Error("offline"))
       .mockResolvedValueOnce({ tree: {}, dirMtimes: {}, stats: { truncated: true } })

@@ -11,15 +11,15 @@
 
 const { watcher } = require("@ignis/server-core");
 
-// Wait after a completed scan. Slow crawls never overlap and do not start a new
-// full scan immediately after finishing the previous one. Each scan without
-// changes doubles the wait up to MAX_IDLE_INTERVAL_MS: a crawl without
-// Depth: infinity costs one PROPFIND per directory, so a fixed short interval
-// turns an idle open vault into a constant download. Any change, or the app
-// returning to the foreground, resets it.
+// Wait after a completed scan. Each scan without changes doubles the idle
+// interval. Changes and foregrounding can reset that interval, but multi-request
+// listings also have a separate floor based on their measured PROPFIND count.
 const DEFAULT_INTERVAL_MS = 10000;
 const MIN_INTERVAL_MS = 3000;
 const MAX_IDLE_INTERVAL_MS = 5 * 60 * 1000;
+// Budget per vault for the watcher, leaving room for interactive reads/writes.
+const LISTING_REQUESTS_PER_MINUTE = 6;
+const MAX_TIMEOUT_MS = 2 ** 31 - 1;
 const MAX_TRACKED_CLIENTS = 64;
 // A mass change (branch switch, bulk import) would otherwise flood the socket.
 const MAX_EVENTS_PER_POLL = 200;
@@ -103,18 +103,40 @@ function nextInterval(entry, result) {
   return Math.min(MAX_IDLE_INTERVAL_MS, Math.max(base, entry.intervalMs * 2));
 }
 
+function cooldownRemaining(entry) {
+  return Math.max(0, (entry.nextScanAt || 0) - Date.now());
+}
+
+async function listForPoll(entry) {
+  let retryAt = 0;
+  const startedAt = Date.now();
+  try {
+    const listed = await entry.backend.listTree();
+    const requests = listed.stats?.requests;
+    if (Number.isSafeInteger(requests) && requests > 0) {
+      const measured = requests > 1 ? requests * (60000 / LISTING_REQUESTS_PER_MINUTE) : 0;
+      entry.costIntervalMs = listed.stats.truncated ? Math.max(entry.costIntervalMs || 0, measured) : measured;
+    }
+    if (listed.stats?.truncated) throw new Error("WebDAV 目录扫描被截断");
+    return listed;
+  } catch (e) {
+    if (Number.isFinite(e.retryAt)) retryAt = e.retryAt;
+    throw e;
+  } finally {
+    const finishedAt = Date.now();
+    entry.lastCostMs = finishedAt - startedAt;
+    entry.nextScanAt = Math.max(retryAt, finishedAt + (entry.costIntervalMs || 0));
+  }
+}
+
 async function pollOnce(vaultId, entry) {
-  if (entry.stopped || isPaused(entry) || !watcher.hasListeners(vaultId)) {
+  if (entry.stopped || isPaused(entry) || !watcher.hasListeners(vaultId) || cooldownRemaining(entry) > 0) {
     return { skipped: true, events: 0 };
   }
 
   let listed;
-  const startedAt = Date.now();
-
   try {
-    listed = await entry.backend.listTree();
-    entry.lastCostMs = Date.now() - startedAt;
-    if (listed.stats?.truncated) throw new Error("WebDAV 目录扫描被截断");
+    listed = await listForPoll(entry);
   } catch (e) {
     // A transient network failure must not reset the baseline, or the next
     // successful poll would report the whole vault as newly created.
@@ -160,12 +182,18 @@ async function refresh(vaultId) {
     return entry.refreshTask;
   }
 
+  if (cooldownRemaining(entry) > 0) {
+    return { skipped: true, events: 0 };
+  }
+
   entry.running = true;
   entry.refreshTask = pollOnce(vaultId, entry)
     .catch(() => ({ events: 0 }))
     .finally(() => {
       entry.running = false;
       entry.refreshTask = null;
+      // A manual refresh may have run while a periodic timer was armed.
+      if (entry.timer !== null && cooldownRemaining(entry) > 0) entry.arm();
     });
 
   return entry.refreshTask;
@@ -184,46 +212,50 @@ async function start(vaultId, backend, options = {}) {
   const entry = { backend, snapshot: null, intervalMs: requestedInterval, baseIntervalMs: requestedInterval,
     clients: new Map(), timer: null, running: false, refreshTask: null, stopped: false };
   pollers.set(vaultId, entry);
-  let snapshot = null;
 
-  // Seed the baseline immediately; a missing baseline would report every
-  // existing file as created on the first poll.
-  try {
-    const listed = await backend.listTree();
-    if (listed.stats?.truncated) throw new Error("WebDAV 目录扫描被截断");
-
-    snapshot = snapshotOf(listed.tree);
-  } catch (e) {
-    console.warn("[webdav] Initial snapshot failed for", vaultId + ":", e.message);
-  }
-
-  if (entry.stopped) return entry;
-  entry.snapshot = snapshot;
-
-  const arm = () => {
+  const arm = (delay = entry.intervalMs) => {
     if (entry.stopped) return;
     clearTimeout(entry.timer);
     entry.timer = setTimeout(async () => {
-      let result;
-      try {
-        result = await refresh(vaultId);
-      } finally {
-        entry.intervalMs = nextInterval(entry, result);
-        arm();
-      }
-    }, entry.intervalMs);
+      entry.timer = null;
+      const result = await refresh(vaultId);
+      entry.intervalMs = nextInterval(entry, result);
+      arm();
+    }, Math.min(MAX_TIMEOUT_MS, Math.max(delay, cooldownRemaining(entry))));
     if (typeof entry.timer.unref === "function") entry.timer.unref();
   };
-  entry.arm = arm;
-  arm();
 
-  pollers.set(vaultId, entry);
+  // Capture the persisted baseline before the live listing can update the mirror.
+  const seed = async () => {
+    let fallback;
+    try {
+      if (backend.canServeSnapshot?.()) fallback = backend.snapshotListing();
+    } catch (e) {
+      console.warn("[webdav] Could not read persisted snapshot for", vaultId + ":", e.message);
+    }
+    try {
+      const listed = await listForPoll(entry);
+      if (!entry.stopped) entry.snapshot = snapshotOf(listed.tree);
+    } catch (e) {
+      console.warn("[webdav] Initial snapshot failed for", vaultId + ":", e.message);
+      if (!entry.stopped && fallback) entry.snapshot = snapshotOf(fallback.tree);
+    }
+    return { events: 0, seeded: entry.snapshot !== null };
+  };
 
+  // Refreshes received during startup join the seed. A second listing could
+  // race the baseline or run before the first scan has established its cost.
+  entry.refreshTask = seed().finally(() => {
+    entry.refreshTask = null;
+    if (entry.stopped) return;
+    entry.arm = arm;
+    arm();
+  });
+  await entry.refreshTask;
   return entry;
 }
 
-// A client page became visible or hidden. Becoming visible polls at once and
-// restarts the short interval, so edits made elsewhere show up promptly.
+// Foregrounding resets idle backoff and asks for the earliest eligible poll.
 function setVisibility(vaultId, clientId, visible) {
   const entry = pollers.get(vaultId);
   if (!entry || entry.stopped || typeof clientId !== "string" || !clientId) return false;
@@ -235,9 +267,13 @@ function setVisibility(vaultId, clientId, visible) {
   }
   if (visible && entry.arm) {
     entry.intervalMs = entry.baseIntervalMs;
-    clearTimeout(entry.timer);
-    entry.timer = null;
-    refresh(vaultId).finally(() => entry.arm());
+    if (cooldownRemaining(entry) > 0) {
+      entry.arm(0);
+    } else {
+      clearTimeout(entry.timer);
+      entry.timer = null;
+      refresh(vaultId).finally(() => entry.arm());
+    }
   } else if (!wasPaused && isPaused(entry)) {
     console.log(`[webdav] vault=${vaultId} all clients hidden; polling paused`);
   }

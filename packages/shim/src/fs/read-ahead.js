@@ -69,6 +69,13 @@ export function createReadAhead(metadataCache, contentCache) {
   }
 
   function fetchAround(path) {
+    // Startup indexing can call readFile for many notes. On WebDAV, avoid
+    // turning each of those demanded reads into four speculative DAV reads.
+    const startup = globalThis.window?.__ignisBooting !== false;
+    if (startup && globalThis.window?.__vaultConfig?.remote === true) {
+      return;
+    }
+
     if (freeCacheRoom() < roomNeededForLastSkippedBatch) {
       return;
     }

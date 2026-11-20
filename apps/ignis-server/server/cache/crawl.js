@@ -128,7 +128,11 @@ async function listRemote(vaultId, backend) {
   }
 
   const live = backend.listTree();
-  const first = await Promise.race([live, delay(SNAPSHOT_WAIT_MS).then(() => null)]);
+  const first = await Promise.race([live, delay(SNAPSHOT_WAIT_MS).then(() => null)]).catch((error) => {
+    if (!error?.retryAt) throw error;
+    console.warn(`[webdav] vault=${vaultId} booting from local snapshot during rate limit`);
+    return backend.snapshotListing();
+  });
 
   if (first) {
     return first;
@@ -196,6 +200,7 @@ function buildVaultInfo(vaultId, vaultPath) {
     path: vaultPath,
     platform: process.platform,
     version: config.obsidianVersion,
+    remote: remoteVaults.isRemoteVault(vaultId),
     trustPlugins: settings.get("trustedVaults").includes(vaultId),
   };
 }

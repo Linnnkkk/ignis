@@ -10,6 +10,7 @@
 
 const http = require("http");
 const https = require("https");
+const { createHash } = require("crypto");
 const { URL } = require("url");
 
 const DEFAULT_TIMEOUT_MS = 20000;
@@ -33,6 +34,34 @@ class WebdavError extends Error {
 // Keep-alive agents are the single biggest win here: a cold vault crawl issues
 // hundreds of PROPFINDs, and a fresh TLS handshake per request would dominate.
 const agentPool = new Map();
+
+// Shared by requests to the same origin with the same credentials, including
+// fallback bootstrap calls and concurrent plugin reads. Keep only hashes.
+const rateLimits = new Map();
+const MAX_RATE_LIMITS = 128;
+
+function rateLimitError(status, until) {
+  const error = new WebdavError("WebDAV 服务限制了请求频率，请稍后再试（HTTP " + status + "）", status);
+  error.retryAt = until;
+  return error;
+}
+
+function rememberRateLimit(key, response) {
+  const { status, headers, body } = response;
+  const retryAfter = headers["retry-after"];
+  const blocked = status === 503 && /\bBlockedTemporarily\b/i.test(body.toString("utf8", 0, 4096));
+  if (status !== 429 && !blocked && !(status === 503 && retryAfter)) return null;
+
+  const now = Date.now();
+  const serverUntil = /^\d+$/.test(retryAfter || "") ? now + Number(retryAfter) * 1000 : Date.parse(retryAfter);
+  const fallback = blocked ? 30 * 60 * 1000 : 60 * 1000;
+  const until = Math.max(rateLimits.get(key)?.until || 0,
+    Number.isFinite(serverUntil) && serverUntil > now ? serverUntil : now + fallback);
+  rateLimits.delete(key);
+  rateLimits.set(key, { status, until });
+  if (rateLimits.size > MAX_RATE_LIMITS) rateLimits.delete(rateLimits.keys().next().value);
+  return rateLimitError(status, until);
+}
 
 function agentFor(protocol, insecure) {
   const key = protocol + (insecure ? ":insecure" : "");
@@ -91,7 +120,20 @@ function request(method, target, options = {}) {
       sentHeaders["Content-Length"] = Buffer.byteLength(body);
     }
 
-    const req = httpRequest(url, method, sentHeaders, insecure, timeout, resolve, reject, maxBytes);
+    const key = createHash("sha256").update(url.origin).update("\0")
+      .update(String(sentHeaders.Authorization || sentHeaders.authorization || "")).digest("hex");
+    const limited = rateLimits.get(key);
+    if (limited && limited.until > Date.now()) {
+      reject(rateLimitError(limited.status, limited.until));
+      return;
+    }
+    if (limited) rateLimits.delete(key);
+
+    const req = httpRequest(url, method, sentHeaders, insecure, timeout, (response) => {
+      const error = rememberRateLimit(key, response);
+      if (error) reject(error);
+      else resolve(response);
+    }, reject, maxBytes);
 
     if (req === null) {
       return;
@@ -437,6 +479,27 @@ function listTree(vaultUrl, options = {}) {
   return scan.task;
 }
 
+// Keep continuation requests on the same collection and origin. Link targets
+// are server input, and the next request carries the original credentials.
+function nextListingPage(link, current, collection) {
+  if (!link) return null;
+  const links = Array.from(link.matchAll(/<([^>]*)>\s*((?:;\s*[^,<>]+)*)/g));
+  const next = links.filter(([, , params]) => {
+    const rel = params.match(/;\s*rel\s*=\s*(?:"([^"]*)"|([^;\s]+))/i);
+    return (rel?.[1] || rel?.[2] || "").toLowerCase().split(/\s+/).includes("next");
+  });
+  if (next.length === 0) return null;
+  if (next.length === 1) {
+    try {
+      const target = new URL(next[0][1], current);
+      const root = new URL(collection);
+      if (target.origin === root.origin && target.pathname === root.pathname &&
+          !target.hash && !target.username && !target.password && target.search) return target.href;
+    } catch { /* Invalid continuation is an incomplete listing. */ }
+  }
+  throw new WebdavError("WebDAV 目录分页地址无效，无法生成完整快照");
+}
+
 // depth: "auto" prefers one Infinity PROPFIND (a whole vault in a single
 // round-trip) and degrades to level-by-level crawling.
 async function scanTree(vaultUrl, options, session) {
@@ -489,19 +552,41 @@ async function scanTree(vaultUrl, options, session) {
     return true;
   };
 
+  const listPages = async (collection, headers, maxBytes) => {
+    const seen = new Set();
+    const entries = [];
+    let target = collection;
+    let bytes = 0;
+    while (target) {
+      if (seen.has(target) || seen.size >= 64) {
+        throw new WebdavError("WebDAV 目录分页超限或循环，无法生成完整快照");
+      }
+      seen.add(target);
+      const response = await request("PROPFIND", target, {
+        headers, body: PROPFIND_BODY, insecure, maxBytes,
+        timeout: headers.Depth === "infinity" ? Math.max(timeout, 60000) : timeout,
+      });
+      stats.requests += 1;
+      if (response.status !== 207) {
+        if (seen.size === 1) return { status: response.status, entries };
+        throw new WebdavError("WebDAV 目录分页失败（HTTP " + response.status + "）", response.status);
+      }
+      bytes += response.body.length;
+      if (bytes > 256 * 1024 * 1024) throw new WebdavError("WebDAV 目录分页总大小超限");
+      const page = parseMultistatus(response.body.toString("utf8"));
+      const next = nextListingPage(response.headers.link, target, collection);
+      for (const entry of page) entries.push(entry);
+      target = next;
+    }
+    return { status: 207, entries };
+  };
+
   // Returns the parsed children of one directory (excluding itself).
   const listDirectory = async (rel) => {
     const target = new URL(
       url.protocol + "//" + url.host + withSlash(basePath, rel),
     ).href;
-    const res = await request("PROPFIND", target, {
-      headers: baseHeaders,
-      body: PROPFIND_BODY,
-      timeout,
-      insecure,
-    });
-
-    stats.requests += 1;
+    const res = await listPages(target, baseHeaders, MAX_XML_BYTES);
 
     if (res.status === 401) {
       throw new WebdavError("WebDAV 认证失败（401）", 401);
@@ -511,7 +596,7 @@ async function scanTree(vaultUrl, options, session) {
       throw new WebdavError("WebDAV 目录读取失败（HTTP " + res.status + "）", res.status);
     }
 
-    const entries = parseMultistatus(res.body.toString("utf8"));
+    const entries = res.entries;
     if (!entries.some((entry) => toRelPath(entry.href, basePath) === rel && entry.isDir)) {
       throw new WebdavError("WebDAV 目录响应缺少自身，无法生成完整快照");
     }
@@ -577,6 +662,7 @@ async function scanTree(vaultUrl, options, session) {
   };
 
   let usedInfinity = false;
+  const checkedDirectories = new Map();
 
   // Fast path: one Infinity PROPFIND returns the whole vault in a single
   // round-trip. Latency, not throughput, dominates a remote vault crawl
@@ -586,18 +672,10 @@ async function scanTree(vaultUrl, options, session) {
     const target = new URL(origin + basePath).href;
 
     try {
-      const res = await request("PROPFIND", target, {
-        headers: Object.assign({}, baseHeaders, { Depth: "infinity" }),
-        body: PROPFIND_BODY,
-        timeout: Math.max(timeout, 60000),
-        insecure,
-        maxBytes: 256 * 1024 * 1024,
-      });
-
-      stats.requests += 1;
+      const res = await listPages(target, { ...baseHeaders, Depth: "infinity" }, 256 * 1024 * 1024);
 
       if (res.status === 207) {
-        const entries = parseMultistatus(res.body.toString("utf8"));
+        const entries = res.entries;
         if (!entries.some((entry) => toRelPath(entry.href, basePath) === "" && entry.isDir)) {
           throw new WebdavError("WebDAV 目录响应缺少自身，无法生成完整快照");
         }
@@ -645,6 +723,7 @@ async function scanTree(vaultUrl, options, session) {
           for (const entry of rootDirs) {
             const rel = toRelPath(entry.href, basePath);
             const children = await listDirectory(rel);
+            checkedDirectories.set(rel, children);
             if (children.some((child) => !isIgnored(child.rel) && !returned.has(child.rel))) {
               session.infinityUnsupported = true;
               break;
@@ -695,7 +774,7 @@ async function scanTree(vaultUrl, options, session) {
       for (let i = 0; i < batch.length; i += concurrency) {
         const slice = batch.slice(i, i + concurrency);
         const results = await Promise.all(
-          slice.map(async (rel) => ({ rel, children: await listDirectory(rel) })),
+          slice.map(async (rel) => ({ rel, children: checkedDirectories.get(rel) ?? await listDirectory(rel) })),
         );
 
         for (const result of results) {

@@ -135,7 +135,7 @@ function collectSlice(entries, predicate, perFileCap, budget, label) {
   return { files, bytes };
 }
 
-function selectPrefetchTargets(tree, totalBudget) {
+function selectPrefetchTargets(tree, totalBudget, remote) {
   // Tree key order matches directory traversal (the server walk emits parent before children).
   const entries = Object.entries(tree);
 
@@ -161,6 +161,10 @@ function selectPrefetchTargets(tree, totalBudget) {
     files: [...core.files, ...data.files],
     bytes: core.bytes + data.bytes,
   };
+
+  // A remote bulk batch still causes a DAV read for every file. Leave optional
+  // content to demand reads instead of warming arbitrary traversal-order notes.
+  if (remote) return { priority, bulk: null };
 
   const admitted = new Set(priority.files.map((f) => f.path));
 
@@ -372,18 +376,20 @@ export function prefetchVaultContent(
         // Unknown enablement must not exclude any plugin from warmup.
       }
     }
-    return selectPrefetchTargets(targets, totalBudget);
+    return selectPrefetchTargets(targets, totalBudget, options.remote);
   }
-  const selected = options.enabledPluginsOnly ? select() : Promise.resolve(selectPrefetchTargets(tree, totalBudget));
+  const selected = options.enabledPluginsOnly
+    ? select()
+    : Promise.resolve(selectPrefetchTargets(tree, totalBudget, options.remote));
   const priorityDone = selected.then(result => {
     slices = result;
     return runBatches(vaultId, slices.priority, contentCache, "priority", options.onProgress);
   });
 
-  // Bulk streams after priority so it does not contend for connections while boot waits on priority, and swallows its own rejection.
+  // Local bulk streams after priority so it does not contend for boot connections.
   const bulkDone = priorityDone
     .catch(() => {})
-    .then(() => slices && runBatches(vaultId, slices.bulk, contentCache, "bulk"))
+    .then(() => slices?.bulk && runBatches(vaultId, slices.bulk, contentCache, "bulk"))
     .catch((e) => {
       console.warn("[ignis] Prefetch bulk failed:", e && e.message);
     });

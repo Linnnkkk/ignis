@@ -404,7 +404,7 @@ function mockPropfind(reply) {
       if (answer instanceof Error) return req.emit("error", answer);
       const res = new EventEmitter();
       res.statusCode = answer.status ?? 207;
-      res.headers = {};
+      res.headers = answer.headers || {};
       res.destroy = () => {};
       onResponse(res);
       res.emit("data", Buffer.from(answer.body ?? scanXml));
@@ -415,6 +415,57 @@ function mockPropfind(reply) {
 }
 const scanXml = '<multistatus><response><href>/dav/</href><propstat><prop><resourcetype><collection/></resourcetype></prop><status>HTTP/1.1 200 OK</status></propstat></response><response><href>/dav/a.md</href><propstat><prop><resourcetype/><getcontentlength>3</getcontentlength></prop><status>HTTP/1.1 200 OK</status></propstat></response></multistatus>';
 const mockBase = "http://mock.invalid/dav/";
+
+describe("listing pagination and rate limits", () => {
+  it("combines a full first page and continuation, preserving auth and Depth", async () => {
+    const [self, file] = scanXml.match(/<response>.*?<\/response>/g);
+    const transport = mockPropfind(({ path, headers }) => {
+      expect(headers.Authorization).toBe("Basic " + Buffer.from(`${creds.username}:${creds.password}`).toString("base64"));
+      expect(headers.Depth).toBe("1");
+      if (path === "/dav/") {
+        const files = Array.from({ length: 750 }, (_, i) => file.replace("a.md", `n${i}.md`));
+        return {
+          body: `<multistatus>${self}${files.join("")}</multistatus>`,
+          headers: { link: '</dav/?cursor=next%2Bpage>; rel="next"' },
+        };
+      }
+      expect(path).toBe("/dav/?cursor=next%2Bpage");
+      return { body: `<multistatus>${file.replace("a.md", "last.md")}</multistatus>` };
+    });
+    try {
+      const result = await listTree(mockBase, { ...creds, depth: "depth1" });
+      expect(Object.keys(result.tree)).toHaveLength(751);
+      expect(result.tree).toHaveProperty(["last.md"]);
+      expect(result.stats.requests).toBe(2);
+    } finally { transport.mockRestore(); }
+  });
+
+  it.each(['<http://elsewhere.invalid/dav/?cursor=1>; rel="next"', '</different/?cursor=1>; rel="next"', '<?cursor=1>; rel="next"'])(
+    "rejects an unsafe or looping continuation %s", async (link) => {
+      const transport = mockPropfind(() => ({ headers: { link } }));
+      try {
+        await expect(listTree(mockBase, { depth: "depth1" })).rejects.toThrow(/分页/);
+        expect(transport).toHaveBeenCalledTimes(link.startsWith('<?') ? 2 : 1);
+      } finally { transport.mockRestore(); }
+    });
+
+  it("shares the Retry-After window across vault paths but isolates credentials", async () => {
+    const time = vi.spyOn(Date, "now").mockReturnValue(100000);
+    const url = "http://limited.invalid/dav/";
+    let reply = { status: 503, headers: { "retry-after": "12" }, body: "<code>BlockedTemporarily</code>" };
+    const transport = mockPropfind(() => reply);
+    try {
+      await expect(listTree(url, creds)).rejects.toMatchObject({ status: 503, retryAt: 112000 });
+      await expect(listTree(url + "other/", creds)).rejects.toMatchObject({ status: 503, retryAt: 112000 });
+      expect(transport).toHaveBeenCalledTimes(1);
+      reply = {};
+      await expect(listTree(url, { ...creds, password: "different" })).resolves.toHaveProperty("tree");
+      time.mockReturnValue(112000);
+      await expect(listTree(url, creds)).resolves.toHaveProperty("tree");
+      expect(transport).toHaveBeenCalledTimes(3);
+    } finally { transport.mockRestore(); time.mockRestore(); }
+  });
+});
 
 describe("session tree scans", () => {
   it("shares concurrent complete scans but never caches completed trees", async () => {

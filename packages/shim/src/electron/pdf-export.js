@@ -4,6 +4,12 @@ const pending = new Map();
 
 export function installPdfResult() {
   if (window.__vitreusPdfResult) return;
+  window.__vitreusPdfPickerOpened = (id) => {
+    const job = pending.get(id);
+    if (!job) return false;
+    clearTimeout(job.timer);
+    return true;
+  };
   window.__vitreusPdfResult = (id, result) => {
     const job = pending.get(id);
     if (!job) return;

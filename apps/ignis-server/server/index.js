@@ -119,7 +119,7 @@ const fs = require("fs");
 // ★ Vitreus 构建标记：排障用（前端探针读它确认沙箱里跑的是哪个 bundle——
 //   曾经"修复推了但手机跑旧 server"排查一整天，加这个一眼分辨）
 app.get("/__vitreus", (req, res) => {
-  res.json({ bundle: "v8-asarfull", nodeAsar: true, i18nFallback: true });
+  res.json({ bundle: "v9-asar-rollback", nodeAsar: true, i18nFallback: true });
 });
 
 // ★ Vitreus：Node 侧 asar/asar.gz 解包（对齐官方 Docker entrypoint 的用户自备流程：
@@ -127,75 +127,141 @@ app.get("/__vitreus", (req, res) => {
 //   app 只收这两种格式，不分发任何 Obsidian 内容——合规红线）。
 //   ArkTS 解包器跳过 unpacked 文件导致 i18n 缺失（1.13+ 的 i18n 是 unpacked），
 //   这里 Node 解包 + unpacked 清单 + 版本警告（官方也 pin 1.12.7，新版本 shim 可能 misbehave）。
-  const zlib = require("zlib");
+const zlib = require("zlib");
 (function unpackAsarIfPresent() {
-  // 支持两种自备格式：obsidian.asar.gz（官方 releases 默认）/ obsidian.asar
-  const gzPath = path.join(config.obsidianAssetsPath, "obsidian.asar.gz");
-  const asarPath = path.join(config.obsidianAssetsPath, "obsidian.asar");
-  let workPath = null;
-  let asarBuf = null;
-  try {
-    if (fs.existsSync(gzPath)) {
-      console.log("[vitreus-asar] found obsidian.asar.gz, gunzip...");
-      asarBuf = zlib.gunzipSync(fs.readFileSync(gzPath));
-      workPath = gzPath;
-    } else if (fs.existsSync(asarPath)) {
-      asarBuf = fs.readFileSync(asarPath);
-      workPath = asarPath;
-    } else {
-      console.log("[vitreus-asar] no obsidian.asar/.asar.gz found, skip");
-      return;
+  const assets = config.obsidianAssetsPath;
+  const backup = assets + ".backup";
+  const unpacking = assets + ".unpacking";
+  const discarded = assets + ".discarded";
+  const retired = assets + ".retired";
+  function archiveIn(dir) {
+    const gz = path.join(dir, "obsidian.asar.gz");
+    if (fs.existsSync(gz)) return gz;
+    const asar = path.join(dir, "obsidian.asar");
+    return fs.existsSync(asar) ? asar : null;
+  }
+  function hasIndex(dir) {
+    const stat = fs.lstatSync(path.join(dir, "index.html"), { throwIfNoEntry: false });
+    return !!stat && stat.isFile() && stat.size > 0;
+  }
+  function remove(dir) {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+  function discardActive() {
+    if (!fs.existsSync(assets)) return;
+    remove(discarded);
+    fs.renameSync(assets, discarded);
+  }
+  function rollback() {
+    discardActive();
+    if (fs.existsSync(backup)) {
+      fs.renameSync(backup, assets);
+      console.warn("[vitreus-asar] restored previous assets");
     }
-
-    const head = asarBuf.subarray(0, 16);
-    const jsonLen = head.readUInt32LE(12);
-    const header = JSON.parse(asarBuf.subarray(16, 16 + jsonLen).toString("utf8"));
-    let base = 16 + jsonLen;
-    base = (base + 3) & ~3; // 4字节对齐
-
-    // 版本警告（对齐官方：版本 ≠ 1.12.7 时提示 shim 兼容风险）
+    remove(discarded);
+  }
+  function retireBackup() {
     try {
-      const pkg = header.files && header.files["package.json"];
-      if (pkg) {
-        const pkgTxt = asarBuf.subarray(base + Number(pkg.offset), base + Number(pkg.offset) + pkg.size).toString("utf8");
-        const ver = JSON.parse(pkgTxt).version;
-        if (ver && ver !== "1.12.7") {
-          console.warn(`[vitreus-asar] WARNING: Obsidian ${ver} — shim 兼容性最佳版本是 1.12.7（官方 Docker 同款 pin），新版可能异常`);
-        }
+      remove(retired);
+      if (fs.existsSync(backup)) {
+        // Retire atomically before recursive cleanup so a killed process cannot leave half a backup.
+        fs.renameSync(backup, retired);
+        remove(retired);
       }
-    } catch { /* 版本读取失败不阻断 */ }
+    } catch (e) {
+      console.warn("[vitreus-asar] backup cleanup failed:", e.message);
+    }
+  }
 
-    let fileCount = 0;
-    let unpackedCount = 0;
-    const unpackedList = [];
-    function walk(node, prefix) {
-      if (!node.files) return;
-      for (const [name, meta] of Object.entries(node.files)) {
-        const rel = prefix ? prefix + "/" + name : name;
-        if (meta.files) {
-          walk(meta, rel);
-        } else {
-          if (meta.unpacked) {
-            unpackedCount++;
-            if (unpackedList.length < 30) unpackedList.push(rel);
-            continue;
+  let installing = false;
+  try {
+    if (!fs.existsSync(assets) && fs.existsSync(backup)) {
+      // An import, publication, or rollback may have stopped between renames.
+      fs.renameSync(backup, assets);
+    } else if (!fs.existsSync(assets) && archiveIn(discarded)) {
+      // A first install has no backup. Retry its archive after interrupted publication.
+      fs.renameSync(discarded, assets);
+    }
+    const archive = archiveIn(assets);
+    if (!archive) {
+      if (hasIndex(assets)) {
+        retireBackup();
+        try { remove(discarded); } catch (e) {
+          console.warn("[vitreus-asar] archive cleanup failed:", e.message);
+        }
+      } else if (fs.existsSync(backup)) {
+        rollback();
+      }
+    } else {
+      installing = true;
+      remove(unpacking);
+      fs.mkdirSync(unpacking);
+      const bytes = fs.readFileSync(archive);
+      const asar = archive.endsWith(".gz") ? zlib.gunzipSync(bytes) : bytes;
+      const jsonLen = asar.readUInt32LE(12);
+      const base = Math.ceil((16 + jsonLen) / 4) * 4;
+      if (base > asar.length) throw new Error("Truncated ASAR header");
+      const header = JSON.parse(asar.subarray(16, 16 + jsonLen).toString("utf8"));
+      let fileCount = 0;
+      let unpackedCount = 0;
+      function walk(node, dir) {
+        if (!node.files || typeof node.files !== "object" || Array.isArray(node.files)) {
+          throw new Error("Invalid ASAR file table");
+        }
+        for (const [name, meta] of Object.entries(node.files)) {
+          if (!name || name === "." || name === ".." || /[/\\\0]/.test(name)) {
+            throw new Error("Invalid ASAR entry name");
           }
-          const target = path.join(config.obsidianAssetsPath, rel);
-          fs.mkdirSync(path.dirname(target), { recursive: true });
-          fs.writeFileSync(target, asarBuf.subarray(base + Number(meta.offset), base + Number(meta.offset) + meta.size));
-          fileCount++;
+          const dest = path.join(dir, name);
+          if (meta.files) {
+            walk(meta, dest);
+          } else if (meta.unpacked) {
+            unpackedCount++;
+          } else {
+            const offset = Number(meta.offset);
+            const size = meta.size;
+            if (typeof meta.offset !== "string" || !/^\d+$/.test(meta.offset) ||
+                !Number.isSafeInteger(offset) || !Number.isSafeInteger(size) || size < 0 ||
+                offset > asar.length - base || size > asar.length - base - offset) {
+              throw new Error("Invalid ASAR file range: " + name);
+            }
+            fs.mkdirSync(dir, { recursive: true });
+            fs.writeFileSync(dest, asar.subarray(base + offset, base + offset + size));
+            fileCount++;
+          }
         }
       }
+      walk(header, unpacking);
+      if (!hasIndex(unpacking) || archiveIn(unpacking) ||
+          !/<script[^>]+src="[^"]+"[^>]*>/.test(fs.readFileSync(path.join(unpacking, "index.html"), "utf8"))) {
+        throw new Error("Missing or invalid Obsidian index.html");
+      }
+      try {
+        const pkg = JSON.parse(fs.readFileSync(path.join(unpacking, "package.json"), "utf8"));
+        if (pkg.version && pkg.version !== "1.12.7") {
+          console.warn(`[vitreus-asar] WARNING: Obsidian ${pkg.version} (shim compatibility pin: 1.12.7)`);
+        }
+      } catch { /* Version metadata is optional. */ }
+      console.log(`[vitreus-asar] extracted ${fileCount} files, skipped ${unpackedCount} unpacked entries`);
+      discardActive();
+      fs.renameSync(unpacking, assets);
+      retireBackup();
+      // The imported archive is in discarded after publication.
+      try { remove(discarded); } catch (e) {
+        console.warn("[vitreus-asar] archive cleanup failed:", e.message);
+      }
     }
-    walk(header, "");
-    console.log(`[vitreus-asar] extracted ${fileCount} files, ${unpackedCount} unpacked (no data in asar):`);
-    if (unpackedList.length > 0) {
-      console.log("[vitreus-asar] unpacked sample:", unpackedList.join(", "));
-    }
-    // 成功解包后删除原始包（释放 ~9MB；升级时用户重新导入即可）
-    try { fs.unlinkSync(workPath); } catch { /* 删不掉无碍 */ }
   } catch (e) {
     console.error("[vitreus-asar] extract failed:", e.message);
+    if (installing) {
+      try { rollback(); } catch (restoreError) {
+        console.error("[vitreus-asar] rollback failed:", restoreError.message);
+      }
+    }
+  } finally {
+    try { remove(unpacking); } catch (e) {
+      console.warn("[vitreus-asar] unpack cleanup failed:", e.message);
+    }
   }
 })();
 

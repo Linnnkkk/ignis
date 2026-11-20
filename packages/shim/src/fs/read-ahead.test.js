@@ -304,6 +304,31 @@ describe("readFile on a cache miss", () => {
     expect(transport.readFile).toHaveBeenCalledTimes(2);
   });
 
+  it.each([true, undefined])("reads the demanded WebDAV note without fetching neighbors during startup (%s)", async (booting) => {
+    window.__vaultConfig = { remote: true };
+    window.__ignisBooting = booting;
+    const { fs, transport } = setup({
+      "n/first.md": file(), "n/second.md": file(), "n/next.md": file(),
+    });
+
+    await expect(fs.readFile("n/first.md", "utf8")).resolves.toBe("own:n/first.md");
+    expect(transport.readFile).toHaveBeenCalledTimes(1);
+    expect(batchRequests).toEqual([]);
+
+    window.__ignisBooting = false;
+    await expect(fs.readFile("n/second.md", "utf8")).resolves.toBe("own:n/second.md");
+    expect(batchRequests).toEqual([["n/next.md"]]);
+  });
+
+  it("continues local read-ahead during startup", async () => {
+    window.__vaultConfig = { remote: false };
+    window.__ignisBooting = true;
+    const { fs } = setup({ "n/missed.md": file(), "n/next.md": file() });
+
+    await fs.readFile("n/missed.md", "utf8");
+    expect(batchRequests).toEqual([["n/next.md"]]);
+  });
+
   it("does not read ahead for a binary file", async () => {
     const { fs } = setup({ "n/picture.png": file(), "n/next.md": file() });
 
