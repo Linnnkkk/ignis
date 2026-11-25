@@ -44,7 +44,12 @@ router.post("/webdav/disable", async (req, res) => {
   res.set("Cache-Control", "no-store");
   const remoteWatcher = require("../webdav/remote-watcher");
   const { watcher } = require("@ignis/server-core");
-  const disabled = remoteVaults.list().map(({ vaultId }) => vaultId);
+  const requested = req.query.vault;
+  if (requested !== undefined && (typeof requested !== "string" || requested === "")) {
+    return res.status(400).json({ error: "Invalid vault" });
+  }
+  const disabled = remoteVaults.list().map(({ vaultId }) => vaultId)
+    .filter((id) => requested === undefined || id === requested);
   const stopping = [];
   // Revoke all paths synchronously before yielding to any watcher shutdown.
   for (const id of disabled) {
@@ -57,7 +62,8 @@ router.post("/webdav/disable", async (req, res) => {
   }
   config.refreshVaults();
   await Promise.all(stopping);
-  res.json({ ok: true, disabled, localVault: Object.keys(config.vaults)[0] || "" });
+  const localVault = Object.keys(config.vaults).find((id) => !remoteVaults.isRemoteVault(id));
+  res.json({ ok: true, disabled, localVault: localVault || "" });
 });
 
 // POST /api/vault/webdav/visibility {vault, client, visible}
@@ -75,6 +81,8 @@ router.post("/webdav/visibility", (req, res) => {
 
 // GET /api/vault/list - returns all discovered vaults (re-scans on each call)
 router.get("/list", (req, res) => {
+  res.set("X-Vitreus-Vault-Windows", "1");
+  res.set("Cache-Control", "no-store");
   config.refreshVaults();
 
   const list = Object.entries(config.vaults).map(([id, vaultPath]) => ({

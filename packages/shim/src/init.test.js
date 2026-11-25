@@ -3,6 +3,7 @@ import { describe, it, expect, beforeAll, afterAll, beforeEach } from "vitest";
 describe("resolveVaultId", () => {
   const storage = new Map();
   const requests = [];
+  const replacements = [];
   let infoStatus = 200;
 
   class FakeXHR {
@@ -26,8 +27,14 @@ describe("resolveVaultId", () => {
       href: "http://localhost/",
       search: "",
     },
+    history: { replaceState: (_state, _title, url) => replacements.push(url) },
     localStorage: {
-      getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+      getItem: (k) => {
+        if (k === "last-vault" && globalThis.location.search.includes("vtWindow=1")) {
+          throw new Error("Additional windows must never read last-vault");
+        }
+        return storage.get(k) ?? null;
+      },
       setItem: (k, v) => storage.set(k, v),
       removeItem: (k) => storage.delete(k),
     },
@@ -50,6 +57,7 @@ describe("resolveVaultId", () => {
   beforeEach(() => {
     storage.clear();
     requests.length = 0;
+    replacements.length = 0;
     infoStatus = 200;
     globalThis.location.search = "";
     delete globalThis.__currentVaultId;
@@ -76,6 +84,35 @@ describe("resolveVaultId", () => {
 
     expect(requests).toEqual(["/api/vault/info"]);
     expect(globalThis.__currentVaultId).toBe("Abra");
+  });
+
+  it("passes the extra window flag to the info fallback without reading last-vault", () => {
+    globalThis.location.search = "?vtWindow=1";
+    storage.set("last-vault", "Saved");
+
+    resolveVaultId();
+
+    expect(globalThis.__currentVaultId).toBe("Abra");
+    expect(requests).toEqual(["/api/vault/info?vtWindow=1"]);
+  });
+
+  it("rewrites a deleted explicit vault to a surviving local vault and drops the old file target", () => {
+    globalThis.location.search = "?vault=Gone&vtWindow=1&file=Note.md&workspace=old";
+
+    resolveVaultId([{ id: "Remote", remote: true }, { id: "Local", remote: false }]);
+
+    expect(globalThis.__currentVaultId).toBe("Local");
+    expect(globalThis.__workspaceName).toBe("");
+    expect(replacements).toEqual(["/?vault=Local&vtWindow=1"]);
+  });
+
+  it("keeps an existing remote vault selected when explicitly requested", () => {
+    globalThis.location.search = "?vault=Remote&vtLocalFallback=Local";
+
+    resolveVaultId([{ id: "Remote", remote: true }, { id: "Local", remote: false }]);
+
+    expect(globalThis.__currentVaultId).toBe("Remote");
+    expect(replacements).toEqual([]);
   });
 
   it("leaves the id empty when the server has no vault", () => {

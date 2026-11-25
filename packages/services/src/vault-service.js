@@ -1,4 +1,40 @@
 const API_BASE = "/api/vault";
+// The shim and the vault manager each bundle this service.
+function listState() {
+  return window.__ignisVaultListState ||= { requested: 0, applied: 0 };
+}
+
+function reconcileVaultList(list, request, redirectMissing) {
+  if (!Array.isArray(list)) throw new Error("Invalid vault list");
+
+  const state = listState();
+  if (request < state.applied) return window.__vaultList;
+  state.applied = request;
+  window.__vaultList = list;
+
+  if (vaultService.remembersVault()) {
+    const remembered = localStorage.getItem("last-vault");
+    if (remembered && !list.some(vault => vault.id === remembered)) {
+      localStorage.removeItem("last-vault");
+    }
+  }
+
+  const current = vaultService.getCurrentVaultId();
+  // Bootstrap has not attached an Obsidian vault to the page until it has config.
+  const currentMissing = window.__vaultConfig?.id === current &&
+    !list.some(vault => vault.id === current);
+  if (currentMissing) {
+    window.__currentVaultId = "";
+    window.__vaultConfig = null;
+  }
+
+  window.dispatchEvent(new Event("ignis:vault-list-changed"));
+  if (currentMissing && redirectMissing) {
+    const next = list.find(vault => !vault.remote) || list[0];
+    vaultService.openVault(next?.id || "");
+  }
+  return list;
+}
 
 async function fetchJson(url, options) {
   const res = await fetch(url, options);
@@ -16,29 +52,37 @@ export const vaultService = {
     return window.__currentVaultId || "";
   },
 
-  async listVaults() {
-    const list = await fetchJson(API_BASE + "/list");
-
-    window.__vaultList = list;
-
-    return list;
+  isAdditionalWindow() {
+    return new URLSearchParams(window.location?.search).get("vtWindow") === "1";
   },
 
-  listVaultsSync() {
+  remembersVault() {
+    return !this.isAdditionalWindow() &&
+      !new URLSearchParams(window.location?.search).has("vtHeadless");
+  },
+
+  async listVaults({ redirectMissing = true } = {}) {
+    const request = ++listState().requested;
+    const list = await fetchJson(API_BASE + "/list", { cache: "no-store" });
+
+    return reconcileVaultList(list, request, redirectMissing);
+  },
+
+  listVaultsSync({ redirectMissing = true } = {}) {
+    const request = ++listState().requested;
     const xhr = new XMLHttpRequest();
 
-    xhr.open("GET", API_BASE + "/list", false);
-    xhr.send();
-
-    if (xhr.status === 200) {
-      const list = JSON.parse(xhr.responseText);
-
-      window.__vaultList = list;
-
-      return list;
+    try {
+      xhr.open("GET", API_BASE + "/list", false);
+      xhr.send();
+      if (xhr.status === 200) {
+        return reconcileVaultList(JSON.parse(xhr.responseText), request, redirectMissing);
+      }
+    } catch (err) {
+      console.warn("[ignis] Failed to refresh vault list:", err);
     }
 
-    return [];
+    return null;
   },
 
   async createVault(name) {
@@ -53,6 +97,12 @@ export const vaultService = {
     return this.listVaults();
   },
 
+  vaultUrl(id) {
+    const params = new URLSearchParams({ vault: id });
+    if (this.isAdditionalWindow()) params.set("vtWindow", "1");
+    return `/?${params}`;
+  },
+
   createVaultSync(name) {
     const xhr = new XMLHttpRequest();
 
@@ -60,10 +110,10 @@ export const vaultService = {
     xhr.setRequestHeader("Content-Type", "application/json");
     xhr.send(JSON.stringify({ name }));
 
-    if (xhr.status >= 400) {
-      return null;
-    }
+    if (xhr.status === 409) return "Vault already exists";
+    if (xhr.status < 200 || xhr.status >= 300) return "Failed to create vault";
 
+    this.listVaultsSync({ redirectMissing: false });
     return true;
   },
 
@@ -94,7 +144,7 @@ export const vaultService = {
       history.replaceState(
         history.state,
         "",
-        "/?vault=" + encodeURIComponent(newName),
+        this.vaultUrl(newName),
       );
     }
 
@@ -108,31 +158,19 @@ export const vaultService = {
 
     const wasCurrentVault = id === this.getCurrentVaultId();
 
-    await this.listVaults();
+    await this.listVaults({ redirectMissing: false });
 
     return { wasCurrentVault };
   },
 
-  deleteVaultSync(id) {
-    const xhr = new XMLHttpRequest();
-
-    xhr.open(
-      "DELETE",
-      API_BASE + "/remove?vault=" + encodeURIComponent(id),
-      false,
-    );
-
-    xhr.send();
-
-    return xhr.status < 400;
-  },
-
   openVault(id) {
-    localStorage.setItem("last-vault", id);
+    if (this.remembersVault()) {
+      if (id) localStorage.setItem("last-vault", id);
+      else localStorage.removeItem("last-vault");
+    }
 
-    const target = window.parent !== window ? window.parent : window;
-
-    target.location.href = "/?vault=" + encodeURIComponent(id);
+    const target = this.isAdditionalWindow() ? window : window.parent || window;
+    target.location.href = this.vaultUrl(id);
   },
 
   setVaultTrust(vaultId, trusted = true) {
@@ -149,7 +187,7 @@ export const vaultService = {
       localStorage.removeItem(pluginKey + oldId);
     }
 
-    if (localStorage.getItem("last-vault") === oldId) {
+    if (this.remembersVault() && localStorage.getItem("last-vault") === oldId) {
       localStorage.setItem("last-vault", newId);
     }
   },

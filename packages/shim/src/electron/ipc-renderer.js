@@ -128,8 +128,9 @@ const syncHandlers = {
 
   "vault-list": () => {
     const result = {};
+    const list = vaultService.listVaultsSync({ redirectMissing: false }) || window.__vaultList || [];
 
-    for (const v of window.__vaultList || []) {
+    for (const v of list) {
       result[v.id] = {
         path: "/" + v.id,
         ts: Date.now(),
@@ -140,26 +141,26 @@ const syncHandlers = {
     return result;
   },
 
-  "vault-open": (vaultPath, newWindow) => {
-    const id = (vaultPath || "").replace(/^\/+/, "");
-    const vault = (window.__vaultList || []).find((v) => v.id === id);
+  "vault-open": (vaultPath, createNew) => {
+    const id = typeof vaultPath === "string" ? vaultPath.replace(/^\/+/, "") : "";
+    if (!id) return "Vault not found";
 
-    if (!vault && id) {
-      if (!vaultService.createVaultSync(id)) {
-        return "Failed to create vault";
-      }
+    if (createNew === true) {
+      const result = vaultService.createVaultSync(id);
+      if (result !== true) return result;
+    } else {
+      const list = vaultService.listVaultsSync();
+      if (!list) return "Failed to load vault list";
+      if (!list.some(vault => vault.id === id)) return "Vault not found";
     }
 
     vaultService.openVault(id);
-
     return true;
   },
 
-  "vault-remove": (vaultPath) => {
-    const id = (vaultPath || "").replace(/^\/+/, "");
-
-    return vaultService.deleteVaultSync(id);
-  },
+  // Obsidian's channel only forgets a registered folder. Ignis discovers local
+  // folders from disk, so deleting one must go through the confirmed manager action.
+  "vault-remove": () => false,
 
   "vault-move": (oldPath, newPath) => {
     return "Moving vaults is not supported in the web version";

@@ -205,18 +205,9 @@ function buildVaultInfo(vaultId, vaultPath) {
   };
 }
 
-function buildVaultList() {
-  return Object.entries(config.vaults).map(([id, vaultPath]) => ({
-    id,
-    name: id,
-    path: vaultPath,
-  }));
-}
-
 function buildResponse(vaultId, vaultPath, tree, etag) {
   return {
     vault: buildVaultInfo(vaultId, vaultPath),
-    vaultList: buildVaultList(),
     tree,
     etag,
     plugins: getDiscoveredPlugins(),

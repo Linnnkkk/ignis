@@ -1,6 +1,6 @@
 // Bootstrap endpoint for cold start.
 //
-// Serves vault info, vault list, metadata tree, and plugin list as a single pre-compressed response.
+// Serves vault info, metadata tree, and plugin list as a single pre-compressed response.
 
 const express = require("express");
 const config = require("../config");

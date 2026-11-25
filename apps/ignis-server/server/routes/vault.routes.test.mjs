@@ -111,6 +111,35 @@ const refresh = (vault) =>
     body: JSON.stringify({ vault }),
   });
 
+describe("vault discovery while a bootstrap entry is warm", () => {
+  it("keeps bootstrap independent of create, rename, and delete in another vault", async () => {
+    const warm = await bootstrapCache.getOrBuild(VAULT_ID);
+    expect(warm.response).not.toHaveProperty("vaultList");
+
+    const list = async () => {
+      const response = await fetch(`${base}/api/vault/list`);
+      expect(response.headers.get("Cache-Control")).toBe("no-store");
+      return response.json();
+    };
+
+    const created = await fetch(`${base}/api/vault/create`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name: OTHER_ID }),
+    });
+    expect(created.status).toBe(200);
+    expect(await list()).toContainEqual(expect.objectContaining({ id: OTHER_ID, remote: false }));
+
+    expect((await rename(OTHER_ID, RENAMED_ID)).status).toBe(200);
+    const renamed = await list();
+    expect(renamed.map(vault => vault.id)).toEqual([VAULT_ID, RENAMED_ID]);
+
+    expect((await remove(RENAMED_ID)).status).toBe(200);
+    expect((await list()).map(vault => vault.id)).toEqual([VAULT_ID]);
+    expect(await bootstrapCache.getOrBuild(VAULT_ID)).toBe(warm);
+  });
+});
+
 describe("manual refresh", () => {
   it("serves a refresh right after an ordinary crawl", async () => {
     await bootstrapCache.getOrBuild(VAULT_ID);

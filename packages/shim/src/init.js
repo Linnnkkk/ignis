@@ -17,7 +17,7 @@ import { initSettingsWindowGuard } from "./guards/settings-window-guard.js";
 import { initSpellcheckGuard } from "./guards/spellcheck-guard.js";
 import { initPopoutGuard } from "./guards/popout-guard.js";
 import { initPluginCompat } from "./plugin-compat.js";
-import { initVitreusHeadless, isHeadless } from "./vitreus-headless.js";
+import { initVitreusHeadless } from "./vitreus-headless.js";
 
 let bootstrapVirtualPlugins = [];
 
@@ -48,12 +48,19 @@ export function getBootstrapVirtualPlugins() {
   return bootstrapVirtualPlugins;
 }
 
+function vaultRequestUrl(path, vaultId) {
+  const params = new URLSearchParams();
+  if (vaultId) params.set("vault", vaultId);
+  if (vaultService.isAdditionalWindow()) params.set("vtWindow", "1");
+  const query = params.toString();
+  return query ? `${path}?${query}` : path;
+}
+
 function fetchVaultInfo(vaultId) {
   try {
-    const vaultParam = vaultId ? "?vault=" + encodeURIComponent(vaultId) : "";
     const xhr = new XMLHttpRequest();
 
-    xhr.open("GET", "/api/vault/info" + vaultParam, false);
+    xhr.open("GET", vaultRequestUrl("/api/vault/info", vaultId), false);
     xhr.send();
 
     if (xhr.status === 200) {
@@ -66,37 +73,38 @@ function fetchVaultInfo(vaultId) {
   return null;
 }
 
-export function resolveVaultId() {
+export function resolveVaultId(list = null) {
   const urlParams = new URLSearchParams(window.location.search);
-  const remembered = localStorage.getItem("last-vault") || "";
-  const fallback = urlParams.get("vtLocalFallback");
-  let preferred = remembered;
-  if (!urlParams.get("vault") && fallback && remembered !== fallback) {
-    preferred = fallback;
-    if (remembered) {
-      try {
-        const xhr = new XMLHttpRequest();
-        xhr.open("GET", "/api/vault/list", false);
-        xhr.send();
-        if (xhr.status === 200 && JSON.parse(xhr.responseText).some(vault =>
-          vault.id === remembered && vault.remote !== true)) preferred = remembered;
-      } catch {
-        // Fall back to the local vault already verified by the native host.
-      }
-    }
-  }
-  window.__currentVaultId = urlParams.get("vault") || preferred;
+  const requested = urlParams.get("vault") || "";
+  const remembered = vaultService.remembersVault() ? localStorage.getItem("last-vault") || "" : "";
+  const fallback = urlParams.get("vtLocalFallback") || "";
+  const rememberedLocal = list?.some(vault => vault.id === remembered && !vault.remote);
+  const preferred = fallback && !rememberedLocal ? fallback : remembered;
+  const selected = requested || preferred;
 
-  if (!window.__currentVaultId) {
-    const info = fetchVaultInfo("");
-    window.__currentVaultId = info ? info.id : "";
+  if (list) {
+    const match = list.find(vault => vault.id === selected);
+    const localFallback = list.find(vault => vault.id === fallback && !vault.remote);
+    const next = match || localFallback || list.find(vault => !vault.remote) || list[0];
+    const missingRequested = requested && !match;
+    window.__currentVaultId = missingRequested && urlParams.has("vtHeadless") ? "" : next?.id || "";
+
+    if (missingRequested && !urlParams.has("vtHeadless")) {
+      urlParams.set("vault", window.__currentVaultId);
+      urlParams.delete("file");
+      urlParams.delete("workspace");
+      urlParams.delete("load");
+      history.replaceState(history.state, "", `/?${urlParams}`);
+    }
+  } else {
+    window.__currentVaultId = selected || fetchVaultInfo("")?.id || "";
   }
 
   const workspace = urlParams.get("workspace") || "";
   window.__workspaceName = isValidWorkspaceName(workspace) ? workspace : "";
 }
 
-// Single round-trip bootstrap: vault info + vault list + metadata tree + plugins.
+// Bootstrap supplies vault info, the metadata tree, and plugin state.
 // Returns the parsed response, or null if the call failed (no vault, network error, etc.)
 function fetchBootstrap() {
   if (!window.__currentVaultId) {
@@ -108,7 +116,7 @@ function fetchBootstrap() {
 
     xhr.open(
       "GET",
-      "/api/bootstrap?vault=" + encodeURIComponent(window.__currentVaultId),
+      vaultRequestUrl("/api/bootstrap", window.__currentVaultId),
       false,
     );
     xhr.send();
@@ -125,7 +133,7 @@ function fetchBootstrap() {
 
 function applyVaultInfo(info) {
   window.__currentVaultId = info.id;
-  if (!isHeadless()) localStorage.setItem("last-vault", info.id);
+  if (vaultService.remembersVault()) localStorage.setItem("last-vault", info.id);
   window.__obsidianVersion = info.version || "0.0.0";
 
   window.__vaultConfig = {
@@ -160,15 +168,8 @@ function initVaultConfigFallback() {
   if (info) {
     applyVaultInfo(info);
   } else {
+    window.__currentVaultId = "";
     console.warn("[ignis] No vault found, will show manager");
-  }
-}
-
-function initVaultListFallback() {
-  try {
-    vaultService.listVaultsSync();
-  } catch {
-    window.__vaultList = [];
   }
 }
 
@@ -325,13 +326,14 @@ export function initialize() {
   });
   initPluginCompat();
   initVitreusHeadless();
-  resolveVaultId();
+  window.__vtRefreshVaultList = () => vaultService.listVaults();
+  const list = vaultService.listVaultsSync();
+  resolveVaultId(list);
 
   const bootstrap = fetchBootstrap();
 
   if (bootstrap) {
     applyVaultInfo(bootstrap.vault);
-    window.__vaultList = bootstrap.vaultList;
     applyTree(bootstrap.tree);
     fsShim._watcherClient.setTreeEtag(bootstrap.etag);
     applyCoreSyncGuard(bootstrap.plugins);
@@ -358,10 +360,13 @@ export function initialize() {
         resolveWorkspaceAndAppearance();
       });
   } else {
-    initVaultConfigFallback();
-    initVaultListFallback();
-    initMetadataCacheFallback();
-    initCoreSyncGuardFallback();
+    if (window.__currentVaultId) {
+      initVaultConfigFallback();
+      if (window.__currentVaultId) {
+        initMetadataCacheFallback();
+        initCoreSyncGuardFallback();
+      }
+    }
     // No prefetch on the fallback path, so resolve directly; the reads fall through to the network.
     resolveWorkspaceAndAppearance();
     window.__ignisBootReady = Promise.resolve();
