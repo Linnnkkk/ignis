@@ -1,5 +1,5 @@
 <script>
-  import { onMount } from "svelte";
+  import { onMount, tick } from "svelte";
   import {
     Vault,
     Folder,
@@ -8,6 +8,7 @@
     PenLine,
     Trash2,
     Check,
+    LogIn,
   } from "lucide-svelte";
   import Modal from "../components/layout/Modal.svelte";
   import PromptDialog from "../components/layout/PromptDialog.svelte";
@@ -17,6 +18,8 @@
   import Button from "../components/input/Button.svelte";
   import ListItem from "../components/display/ListItem.svelte";
   import PopoverMenu from "../components/menu/PopoverMenu.svelte";
+
+  import { readObsidianAccount, saveObsidianAccount, signInToObsidian } from "./obsidian-login.mjs";
 
   export let vaultService;
 
@@ -38,6 +41,73 @@
   ];
 
   let currentVaultId = vaultService.getCurrentVaultId();
+  const canSignIn = window.location.origin === "http://127.0.0.1:6791" && !currentVaultId;
+  let account = canSignIn ? readObsidianAccount() : {};
+  let signingIn = false;
+  let loginGeneration = 0;
+  let loginBusy = false;
+  let loginError = "";
+  let needsCode = false;
+  let email = "";
+  let password = "";
+  let mfa = "";
+  let loginTrigger;
+  let emailInput;
+  let mfaInput;
+
+  async function showSignIn() {
+    signingIn = true;
+    await tick();
+    emailInput?.focus();
+  }
+
+  function closeSignIn() {
+    loginGeneration += 1;
+    signingIn = false;
+    loginBusy = false;
+    loginError = "";
+    needsCode = false;
+    password = "";
+    mfa = "";
+  }
+
+  async function returnToVaults() {
+    closeSignIn();
+    await tick();
+    loginTrigger?.focus();
+  }
+
+  async function submitSignIn() {
+    if (loginBusy || !email.trim() || !password || (needsCode && !mfa.trim())) return;
+    loginBusy = true;
+    loginError = "";
+    const generation = ++loginGeneration;
+    const result = await signInToObsidian({ email, password, mfa });
+    if (generation !== loginGeneration) return;
+    loginBusy = false;
+    if (result.status === "signed-in") {
+      try {
+        saveObsidianAccount(result.account);
+      } catch {
+        loginError = "无法保存登录状态，请重试。";
+        return;
+      }
+      account = result.account;
+      closeSignIn();
+    } else if (result.status === "needs-code" || result.status === "invalid-code") {
+      needsCode = true;
+      mfa = "";
+      loginError = result.status === "invalid-code" ? "验证码不正确，请重试。" : "";
+      await tick();
+      mfaInput?.focus();
+    } else if (result.status === "invalid-credentials") {
+      loginError = "邮箱或密码不正确，请检查后重试。";
+      needsCode = false;
+      mfa = "";
+    } else {
+      loginError = "暂时无法连接 Obsidian，请稍后重试。";
+    }
+  }
 
   $: deleteMessage = targetVault
     ? 'Are you sure you want to delete "' + targetVault.name + '"?'
@@ -173,13 +243,16 @@
   }
 
   function onModalClose() {
+    closeSignIn();
     if (pendingReload) {
       window.location.reload();
     }
   }
 
   function onEscape() {
-    if (openMenuId) {
+    if (signingIn) {
+      returnToVaults();
+    } else if (openMenuId) {
       openMenuId = null;
     } else {
       modalRef.dismiss();
@@ -189,6 +262,7 @@
   onMount(() => {
     refreshVaults();
     fetchVersion();
+    return closeSignIn;
   });
 </script>
 
@@ -205,7 +279,8 @@
   </svelte:fragment>
 
   <div class="section-header">
-    <h3>Vaults</h3>
+    <h3>{signingIn ? "登录 Obsidian 账号" : "Vaults"}</h3>
+    {#if !signingIn}
     <div class="search-wrapper">
       <SearchInput
         value={searchQuery}
@@ -214,11 +289,35 @@
         }}
       />
     </div>
+    {/if}
   </div>
 
   <div class="section-body">
     <div class="vault-list">
-      {#if vaults.length === 0}
+      {#if signingIn}
+        <form class="account-form" on:submit|preventDefault={submitSignIn}>
+          {#if needsCode}
+            <p>请输入验证器中的两步验证码。</p>
+            <label>验证码
+              <input type="text" inputmode="numeric" autocomplete="one-time-code" required
+                bind:this={mfaInput} bind:value={mfa} disabled={loginBusy} />
+            </label>
+          {:else}
+            <label>邮箱
+              <input type="email" autocomplete="username" required bind:this={emailInput}
+                bind:value={email} disabled={loginBusy} />
+            </label>
+            <label>密码
+              <input type="password" autocomplete="current-password" required bind:value={password} disabled={loginBusy} />
+            </label>
+          {/if}
+          {#if loginError}<p role="alert" class="account-error">{loginError}</p>{/if}
+          <div class="account-actions">
+            <button type="button" on:click={returnToVaults}>返回选库</button>
+            <button type="submit" class="mod-cta" disabled={loginBusy}>{loginBusy ? "正在登录…" : "登录"}</button>
+          </div>
+        </form>
+      {:else if vaults.length === 0}
         <div class="empty">No vaults yet. Create one below.</div>
       {:else if filteredVaults.length === 0}
         <div class="empty">No vaults match your search.</div>
@@ -271,12 +370,21 @@
       {/if}
     </div>
     <div class="footer-right">
+      {#if canSignIn && account.token}
+        <span class="account-status" role="status" title={account.email || account.name || ""}>已登录 Obsidian</span>
+      {:else if canSignIn && !signingIn}
+        <button type="button" class="account-entry" bind:this={loginTrigger} on:click={showSignIn}>
+          <LogIn size="1rem" /> 登录 Obsidian 账号
+        </button>
+      {/if}
+      {#if !signingIn}
       <Button variant="ghost" on:click={showCreateDialog}>
         <svelte:fragment slot="icon">
           <Plus size="1rem" />
         </svelte:fragment>
         Create New Vault
       </Button>
+      {/if}
     </div>
   </svelte:fragment>
 </Modal>
@@ -349,6 +457,26 @@
 {/if}
 
 <style>
+  .account-form {
+    display: grid;
+    gap: 0.8rem;
+    width: min(100%, 24rem);
+    margin: 0 auto;
+    padding: 0.75rem 0.5rem;
+  }
+
+  .account-form label {
+    display: grid;
+    gap: 0.3rem;
+  }
+
+  .account-form input { width: 100%; }
+  .account-form p { margin: 0; }
+  .account-error { color: var(--text-error); }
+  .account-actions { display: flex; justify-content: flex-end; gap: 0.5rem; }
+  .account-entry { display: inline-flex; align-items: center; gap: 0.4rem; }
+  .account-status { color: var(--text-muted); font-size: 0.875rem; }
+
   .section-header {
     display: flex;
     align-items: center;
@@ -444,7 +572,10 @@
 
   .footer-right {
     display: flex;
+    flex-wrap: wrap;
+    align-items: center;
     justify-content: flex-end;
+    gap: 0.5rem;
   }
 
   .version-info {
