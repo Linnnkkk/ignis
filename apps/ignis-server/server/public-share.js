@@ -14,7 +14,7 @@ function setupPublicShare(app, wss, localServer, isSharing) {
   }
 
   function status() {
-    return { running: Boolean(active?.connected), url: active?.connected ? active.url : "" };
+    return { enabled: Boolean(active), running: Boolean(active?.connected), url: active?.connected ? active.url : "" };
   }
 
   function isLocal(req, res, next) {
