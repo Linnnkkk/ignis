@@ -98,6 +98,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
   await dav.close();
+  fs.rmSync(cacheDir, { recursive: true, force: true });
 });
 
 describe("local mirror across restarts", () => {
