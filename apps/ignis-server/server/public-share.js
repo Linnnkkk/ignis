@@ -1,6 +1,25 @@
+const { open } = require("node:fs/promises");
+const { join } = require("node:path");
 const { listenPublicIngress } = require("./public-ingress");
 
-function setupPublicShare(app, wss, localServer, isSharing) {
+async function readRelayConfig(dataRoot) {
+  const { VITREUS_PUBLIC_RELAY_URL: relayUrl, VITREUS_PUBLIC_RELAY_CREDENTIAL: credential } = process.env;
+  if (relayUrl !== undefined || credential !== undefined) return { relayUrl, credential };
+
+  const file = await open(join(dataRoot, "public-relay.json"), "r");
+  try {
+    const stat = await file.stat();
+    if (!stat.isFile() || stat.size > 2048) throw new Error("Invalid relay configuration file");
+    const buffer = Buffer.alloc(2049);
+    const { bytesRead } = await file.read(buffer, 0, buffer.length, 0);
+    if (bytesRead > 2048) throw new Error("Invalid relay configuration file");
+    return JSON.parse(buffer.toString("utf8", 0, bytesRead));
+  } finally {
+    await file.close();
+  }
+}
+
+function setupPublicShare(app, wss, localServer, isSharing, dataRoot) {
   let active;
 
   function stop() {
@@ -34,23 +53,19 @@ function setupPublicShare(app, wss, localServer, isSharing) {
     }
     if (action !== "enable") return res.sendStatus(400);
     if (active || !isSharing()) return res.sendStatus(409);
-    const relayUrl = process.env.VITREUS_PUBLIC_RELAY_URL;
-    const credential = process.env.VITREUS_PUBLIC_RELAY_CREDENTIAL;
-    if (!relayUrl || !credential) return res.sendStatus(503);
-    let url;
-    try {
-      url = new URL(relayUrl);
-    } catch {
-      return res.sendStatus(503);
-    }
-    if (url.protocol !== "https:" || url.origin !== relayUrl.replace(/\/$/, "") ||
-        !/^[A-Za-z0-9_-]{43,128}$/.test(credential)) {
-      return res.sendStatus(503);
-    }
-    const session = { abort: new AbortController(), url: url.origin };
+    const session = { abort: new AbortController() };
     active = session;
     try {
-      session.ingress = await listenPublicIngress({ app, wss, publicOrigin: url.origin });
+      const { relayUrl, credential } = await readRelayConfig(dataRoot);
+      if (session.abort.signal.aborted) return res.sendStatus(409);
+      const url = new URL(relayUrl);
+      if (url.protocol !== "https:" || typeof relayUrl !== "string" ||
+          url.origin !== relayUrl.replace(/\/$/, "") || typeof credential !== "string" ||
+          !/^[A-Za-z0-9_-]{43,128}$/.test(credential)) {
+        throw new Error("Invalid relay configuration");
+      }
+      session.url = url.origin;
+      session.ingress = await listenPublicIngress({ app, wss, publicOrigin: session.url });
       if (session.abort.signal.aborted) {
         session.ingress.close();
         return res.sendStatus(409);

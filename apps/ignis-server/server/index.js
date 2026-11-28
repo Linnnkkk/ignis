@@ -447,7 +447,7 @@ vaultLifecycle.setWss(wss);
 
 // 伺服器模式：动态 serverB（0.0.0.0 + Digest）管理 API（仅回环，ArkTS 壳层调用）
 const lanShare = require("./lan-share").setupLanShare(app, wss, () => publicShare.stop());
-const publicShare = require("./public-share").setupPublicShare(app, wss, server, () => lanShare.status().running);
+const publicShare = require("./public-share").setupPublicShare(app, wss, server, () => lanShare.status().running, config.dataRoot);
 const aiLanService = require("./ai-lan-admin").setupAiLan(app, config, undefined, serviceVaults);
 setupServiceVaults(app, serviceVaults, () => aiLanService.status().access.vaultIds);
 

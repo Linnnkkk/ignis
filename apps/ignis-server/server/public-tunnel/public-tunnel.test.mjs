@@ -4,7 +4,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
-import { request } from 'node:https';
+import { Agent, request } from 'node:https';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
@@ -269,7 +269,10 @@ test('HTTPS and WSS reach real public ingress with the visitor Digest challenge'
   t.after(() => ingress.close());
   await env.connect({ localOrigin: ingress.localOrigin });
   const path = '/api/fs/readFile?vault=synthetic&path=note%2Emd';
-  const challenge = await env.request(path).response;
+  const agent = new Agent({ keepAlive: true, maxSockets: 1 });
+  t.after(() => agent.destroy());
+  const first = env.request(path, { agent });
+  const challenge = await first.response;
   assert.equal(challenge.statusCode, 401);
   await readBody(challenge);
   const { realm, nonce } = Object.fromEntries(Array.from(challenge.headers['www-authenticate']
@@ -279,7 +282,9 @@ test('HTTPS and WSS reach real public ingress with the visitor Digest challenge'
     const response = md5(`${md5(`synthetic:${realm}:synthetic-password`)}:${nonce}:${nc}:fixture:auth:${md5(`GET:${target}`)}`);
     return `Digest username="synthetic", realm="${realm}", nonce="${nonce}", uri="${target}", qop=auth, nc=${nc}, cnonce="fixture", response="${response}"`;
   };
-  const publicNote = await env.request(path, { headers: { Authorization: auth(path, '00000001') } }).response;
+  const retry = env.request(path, { agent, headers: { Authorization: auth(path, '00000001') } });
+  const publicNote = await retry.response;
+  assert.equal(retry.client.reusedSocket, true);
   assert.equal(publicNote.statusCode, 200);
   assert.equal(await readBody(publicNote), 'synthetic note');
   const [session] = publicNote.headers['set-cookie'];

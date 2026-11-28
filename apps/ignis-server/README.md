@@ -29,6 +29,6 @@ VITREUS_RELAY_CREDENTIAL_FILE=./vitreus-relay.credential \
 node apps/ignis-server/server/public-tunnel/start-relay.mjs
 ```
 
-For a single-device deployment, configure `VITREUS_PUBLIC_RELAY_URL` and `VITREUS_PUBLIC_RELAY_CREDENTIAL` in the embedded Ignis runtime before starting it. In Vitreus, start Server Mode and select Public Access to get the HTTPS link. Share the link with visitors. They sign in with the Server Mode username and password. Closing Public Access or stopping Server Mode disconnects the device and makes the link return `503` until the device reconnects.
+For a single-device deployment, set `VITREUS_PUBLIC_RELAY_URL` and `VITREUS_PUBLIC_RELAY_CREDENTIAL` in the runtime, or provision a `public-relay.json` file with `relayUrl` and `credential` string fields in the embedded Ignis data directory (`files/ignis-data` in the Vitreus app sandbox). Protect the file with the app account's private permissions. The device reads the file when enabling Public Access, so the connector credential can be rotated without rebuilding the HAP. In Vitreus, start Server Mode and select Public Access to get the HTTPS link. Share the link with visitors. They sign in with the Server Mode username and password. Closing Public Access or stopping Server Mode disconnects the device and makes the link return `503` until the device reconnects.
 
 TLS terminates at the relay, which can read forwarded traffic. Use a relay you trust. Restart the relay after renewing its certificate so it loads the updated certificate files.
