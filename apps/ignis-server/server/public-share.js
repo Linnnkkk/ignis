@@ -97,34 +97,14 @@ function setupPublicShare(app, wss, localServer, isSharing, dataRoot) {
     const session = { abort: new AbortController() };
     active = session;
     let requestingManagedRelay = false;
+    let relayConfigured = false;
     try {
-      let config = await readRelayConfig(dataRoot);
+      const config = await readRelayConfig(dataRoot);
       const provider = process.env.VITREUS_PUBLIC_RELAY_PROVIDER;
-      if (config === null && provider) {
-        requestingManagedRelay = true;
-        config = await requestManagedRelay(provider, managedCredential, session.abort.signal);
-      }
-      if (session.abort.signal.aborted) return res.sendStatus(409);
-      const { relayUrl, credential } = config ?? {};
-      const url = new URL(relayUrl);
-      if (url.protocol !== "https:" || typeof relayUrl !== "string" ||
-          url.origin !== relayUrl.replace(/\/$/, "") || typeof credential !== "string" ||
-          !/^[A-Za-z0-9_-]{43,128}$/.test(credential)) {
-        throw new Error("Invalid relay configuration");
-      }
-      session.url = url.origin;
-      session.ingress = await listenPublicIngress({ app, wss, publicOrigin: session.url });
-      if (session.abort.signal.aborted) {
-        session.ingress.close();
-        return res.sendStatus(409);
-      }
+      requestingManagedRelay = config === null && Boolean(provider);
+      const signal = session.abort.signal;
+      signal.throwIfAborted();
       const { connectPublicTunnel } = await import("./public-tunnel/connector.mjs");
-      const options = {
-        relayUrl: url.origin,
-        credential,
-        localOrigin: session.ingress.localOrigin,
-        signal: session.abort.signal,
-      };
       let retryDelay = 1000;
       const reconnect = () => {
         if (active !== session) return;
@@ -133,7 +113,29 @@ function setupPublicShare(app, wss, localServer, isSharing, dataRoot) {
         retryDelay = Math.min(retryDelay * 2, 30_000);
       };
       const connect = async () => {
-        const connection = await connectPublicTunnel(options);
+        const settings = requestingManagedRelay ? await requestManagedRelay(provider, managedCredential, signal) : config;
+        signal.throwIfAborted();
+        const { relayUrl, credential } = settings ?? {};
+        const url = new URL(relayUrl);
+        if (url.protocol !== "https:" || typeof relayUrl !== "string" ||
+            url.origin !== relayUrl.replace(/\/$/, "") || typeof credential !== "string" ||
+            !/^[A-Za-z0-9_-]{43,128}$/.test(credential)) {
+          throw new Error("Invalid relay configuration");
+        }
+        relayConfigured = true;
+        if (session.url !== url.origin) {
+          const ingress = await listenPublicIngress({ app, wss, publicOrigin: url.origin });
+          if (signal.aborted) {
+            ingress.close();
+            signal.throwIfAborted();
+          }
+          session.ingress?.close();
+          session.ingress = ingress;
+          session.url = url.origin;
+        }
+        const connection = await connectPublicTunnel({
+          relayUrl: url.origin, credential, localOrigin: session.ingress.localOrigin, signal,
+        });
         if (active !== session) {
           connection.close();
           return;
@@ -147,7 +149,7 @@ function setupPublicShare(app, wss, localServer, isSharing, dataRoot) {
     } catch {
       if (active !== session) return res.sendStatus(409);
       stop();
-      if (!session.url && !requestingManagedRelay) {
+      if (!relayConfigured && !requestingManagedRelay) {
         return res.status(503).json({ ...status(), error: "relay-not-configured" });
       }
       return res.status(502).json({ ...status(), error: "relay-unavailable" });

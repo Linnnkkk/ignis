@@ -204,7 +204,7 @@ test('an unprovisioned app obtains its managed HTTPS address on first enable', {
   const dataRoot = mkdtempSync(join(tmpdir(), 'vitreus-managed-app-'));
   const port = await reservePort();
   const publicOrigin = `https://vitreus.test:${port}`;
-  const relay = createManagedPublicRelay({ publicOrigin, tls });
+  let relay = createManagedPublicRelay({ publicOrigin, tls });
   const app = express();
   app.use(express.json());
   app.get('/api/fs/readFile', (_, response) => response.send('synthetic note'));
@@ -279,6 +279,31 @@ test('an unprovisioned app obtains its managed HTTPS address on first enable', {
   }
   assert.equal(status, 503);
   assert.equal(await enable(), url);
+
+  relay.closeTunnel();
+  relay.closeAllConnections();
+  await new Promise((resolve) => relay.close(resolve));
+  relay = createManagedPublicRelay({ publicOrigin, tls });
+  await listen(relay, port);
+  let recovered;
+  for (let attempt = 0; attempt < 40; attempt++) {
+    const response = await fetch(endpoint);
+    const current = await response.json();
+    if (current.running && current.url !== url) {
+      recovered = current.url;
+      break;
+    }
+    await delay(75);
+  }
+  assert.ok(recovered, 'sharing should obtain a new address after relay restart');
+  assert.match(new URL(recovered).hostname, /^[a-f0-9]{32}\.vitreus\.test$/);
+  const oldAddress = await fetch(url + path);
+  assert.equal(oldAddress.status, 404);
+  await oldAddress.text();
+  const newAddress = await fetch(recovered + path);
+  assert.equal(newAddress.status, 401);
+  assert.match(newAddress.headers.get('www-authenticate'), /^Digest /);
+  await newAddress.text();
 });
 
 test('provisioned registration over verified TLS and strict configured origins', { timeout: 8000 }, async (t) => {
