@@ -3,7 +3,8 @@ const { join } = require("node:path");
 const { listenPublicIngress } = require("./public-ingress");
 
 async function readRelayConfig(dataRoot) {
-  const { VITREUS_PUBLIC_RELAY_URL: relayUrl, VITREUS_PUBLIC_RELAY_CREDENTIAL: credential } = process.env;
+  const relayUrl = process.env.VITREUS_PUBLIC_RELAY_URL;
+  const credential = process.env.VITREUS_PUBLIC_RELAY_CREDENTIAL;
   if (relayUrl !== undefined || credential !== undefined) return { relayUrl, credential };
 
   const file = await open(join(dataRoot, "public-relay.json"), "r");
