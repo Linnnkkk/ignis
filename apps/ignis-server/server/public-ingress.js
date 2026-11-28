@@ -2,6 +2,9 @@ const http = require("node:http");
 const { createHmac, randomBytes, timingSafeEqual } = require("node:crypto");
 const { createDigestAuth } = require("./digest-auth");
 
+const publicRequests = new WeakSet();
+const isPublicRequest = (request) => publicRequests.has(request);
+
 const VAULT_ROUTES = new Set(["list", "info", "refresh"]);
 const FS_ROUTES = new Set([
   "access", "appendfile", "batch-read", "copyfile", "download", "download-zip",
@@ -81,6 +84,7 @@ async function listenPublicIngress({ app, wss, publicOrigin }) {
         const expires = Math.floor(Date.now() / 1000) + wsLifetime;
         res.appendHeader("Set-Cookie", `${wsCookie}=${expires}.${sign(expires)}; Max-Age=${wsLifetime}; Path=/; Secure; HttpOnly; SameSite=Strict`);
       }
+      publicRequests.add(req);
       app(req, res);
     });
   });
@@ -122,4 +126,4 @@ async function listenPublicIngress({ app, wss, publicOrigin }) {
   };
 }
 
-module.exports = { listenPublicIngress };
+module.exports = { listenPublicIngress, isPublicRequest };

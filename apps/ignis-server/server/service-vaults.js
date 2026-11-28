@@ -3,6 +3,7 @@ const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
 const remoteRegistry = require("./webdav/registry");
+const { isPublicRequest } = require("./public-ingress");
 
 function createServiceVaults(config) {
   const file = path.join(config.dataRoot, "service-vaults.json");
@@ -63,9 +64,9 @@ function setupServiceVaults(app, serviceVaults, getAuthorized = () => []) {
 
 function redirectServiceVault(serviceVaults) {
   return (req, res, next) => {
-    // Loopback is the native WebView; LAN visitors must receive the selected
-    // vault before client-side last-vault restoration can run.
-    if (!["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(req.socket.remoteAddress) && !Object.hasOwn(req.query, "vault")) {
+    // Public ingress reaches this app over loopback after visitor authentication.
+    const localWebView = ["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(req.socket.remoteAddress) && !isPublicRequest(req);
+    if (!localWebView && !Object.hasOwn(req.query, "vault")) {
       const vault = serviceVaults.resolve("srv");
       if (vault) {
         const query = new URLSearchParams(req.query);

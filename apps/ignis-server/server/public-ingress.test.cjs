@@ -4,6 +4,8 @@ const { test } = require("node:test");
 const { WebSocket, WebSocketServer } = require("ws");
 const { setCredentials } = require("./digest-auth");
 const { listenPublicIngress } = require("./public-ingress");
+const { redirectServiceVault } = require("./service-vaults");
+const express = require("express");
 
 function md5(text) {
   return createHash("md5").update(text).digest("hex");
@@ -60,6 +62,27 @@ test("isolated origin authenticates loopback callers and blocks privileged route
     assert.equal(calls, 1);
     assert.equal((await local(note, { Authorization: digest(auth, note, 1) })).status, 401);
     assert.equal(calls, 1);
+  } finally {
+    setCredentials(null, null);
+    ingress.close();
+  }
+});
+
+test("authenticated browser entry opens the selected server vault", async () => {
+  const app = express();
+  app.get("/", redirectServiceVault({ resolve: () => "fixture vault" }), (_req, res) => res.send("workspace"));
+  const ingress = await listenPublicIngress({ app, publicOrigin: "https://vitreus.test" });
+  setCredentials("test", "test-password");
+  try {
+    const url = ingress.localOrigin + "/";
+    const challenge = await fetch(url);
+    assert.equal(challenge.status, 401);
+    const options = { redirect: "manual", headers: {
+      Authorization: digest(challenge.headers.get("WWW-Authenticate"), "/", 1),
+    } };
+    const response = await fetch(url, options);
+    assert.equal(response.status, 302);
+    assert.equal(response.headers.get("Location"), "/?vault=fixture+vault");
   } finally {
     setCredentials(null, null);
     ingress.close();
