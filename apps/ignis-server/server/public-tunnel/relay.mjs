@@ -1,6 +1,7 @@
-import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { Agent, request, ServerResponse, STATUS_CODES } from 'node:http';
 import { createServer } from 'node:https';
+import { isIP } from 'node:net';
 import {
   checkCredential, keepControlAlive, maxTunnelStreams, parseOrigin, socketOptions, tunnelPath, tunnelStream, WebSocketServer,
 } from './transport.mjs';
@@ -35,7 +36,108 @@ function rejectUpgrade(socket, status) {
     'Content-Length: 0\r\nCache-Control: private, no-store\r\n\r\n');
 }
 
-export function createPublicTunnelRelay({ publicOrigin, credential, tls, maxStreams = 16, attachTimeoutMs = 5000 }) {
+export function createPublicTunnelRelay({ tls, ...options }) {
+  const tunnel = createTunnel(options);
+  const server = createServer(tls, tunnel.request);
+  server.on('upgrade', tunnel.upgrade);
+  server.closeTunnel = tunnel.close;
+  return server;
+}
+
+export function createManagedPublicRelay({ publicOrigin, tls }) {
+  const origin = parseOrigin(publicOrigin, ['https:']);
+  if (!origin.hostname.includes('.') || isIP(origin.hostname) || origin.hostname.endsWith('.')) {
+    throw new TypeError('Managed relay requires a DNS hostname');
+  }
+  const shares = new Map();
+  const idleTimeout = 120_000;
+  let closed = false;
+
+  function expireShares() {
+    const cutoff = Date.now() - idleTimeout;
+    for (const [host, share] of shares) {
+      if (share.tunnel.expired(cutoff)) {
+        share.tunnel.close();
+        shares.delete(host);
+      }
+    }
+  }
+
+  function sendAllocation(outgoing, relayUrl) {
+    outgoing.writeHead(201, { 'Content-Type': 'application/json', 'Cache-Control': 'private, no-store' });
+    outgoing.end(JSON.stringify({ relayUrl }));
+  }
+
+  function requestHost(incoming) {
+    const host = incoming.headers.host?.toLowerCase();
+    const name = incoming.socket.servername;
+    if (typeof name !== 'string') return undefined;
+    const serverName = name.toLowerCase();
+    const expected = origin.port ? `${serverName}:${origin.port}` : serverName;
+    return host === expected ? host : undefined;
+  }
+
+  const server = createServer(tls, (incoming, outgoing) => {
+    const host = requestHost(incoming);
+    if (closed) return fail(outgoing, 503);
+    if (!host) return fail(outgoing, 421);
+    if (host !== origin.host) {
+      const share = shares.get(host);
+      if (!share) return fail(outgoing, 404);
+      return share.tunnel.request(incoming, outgoing);
+    }
+    if (incoming.url !== '/api/v1/shares' || incoming.method !== 'POST') return fail(outgoing, 404);
+    if (incoming.headers.origin !== undefined || incoming.headers['transfer-encoding'] !== undefined ||
+        (incoming.headers['content-length'] ?? '0') !== '0') return fail(outgoing, 400);
+
+    const credential = /^Bearer ([A-Za-z0-9_-]{43})$/.exec(incoming.headers.authorization ?? '')?.[1];
+    if (!credential) return fail(outgoing, 401);
+    const credentialHash = createHash('sha256').update(credential).digest('hex');
+    expireShares();
+    const sourceIp = incoming.socket.remoteAddress;
+    let allocated = 0;
+    for (const share of shares.values()) {
+      if (share.credentialHash === credentialHash) {
+        share.tunnel.renew();
+        return sendAllocation(outgoing, share.relayUrl);
+      }
+      if (share.sourceIp === sourceIp) allocated++;
+    }
+    if (allocated >= 3 || shares.size >= 32) return fail(outgoing, 429);
+
+    const relay = new URL(origin);
+    relay.hostname = `${randomBytes(16).toString('hex')}.${origin.hostname}`;
+    const tunnel = createTunnel({ publicOrigin: relay.origin, credential });
+    shares.set(relay.host, { sourceIp, tunnel, credentialHash, relayUrl: relay.origin });
+    sendAllocation(outgoing, relay.origin);
+  });
+  server.on('upgrade', (incoming, socket, head) => {
+    socket.on('error', () => socket.destroy());
+    if (closed) return rejectUpgrade(socket, 503);
+    const host = requestHost(incoming);
+    if (!host) return rejectUpgrade(socket, 421);
+    const share = shares.get(host);
+    if (!share) return rejectUpgrade(socket, 404);
+    share.tunnel.upgrade(incoming, socket, head);
+  });
+
+  const expiry = setInterval(expireShares, 15_000).unref();
+  server.closeTunnel = () => {
+    closed = true;
+    clearInterval(expiry);
+    for (const share of shares.values()) share.tunnel.close();
+    shares.clear();
+  };
+  server.once('close', server.closeTunnel);
+  return server;
+}
+
+function fail(outgoing, status) {
+  outgoing.writeHead(status, { 'Cache-Control': 'private, no-store', Connection: 'close' });
+  outgoing.end();
+}
+
+function createTunnel({ publicOrigin, credential, maxStreams = 16, attachTimeoutMs = 5000 }) {
   const origin = parseOrigin(publicOrigin, ['https:']);
   checkCredential(credential);
   if (!Number.isSafeInteger(maxStreams) || maxStreams < 1 || maxStreams > maxTunnelStreams ||
@@ -49,16 +151,17 @@ export function createPublicTunnelRelay({ publicOrigin, credential, tls, maxStre
   const active = new Set();
   let control;
   let closed = false;
+  let disconnectedAt = Date.now();
 
-  const server = createServer(tls, (incoming, outgoing) => {
+  function handleRequest(incoming, outgoing) {
     if (incoming.url === tunnelPath) {
       sendError(outgoing, 404);
       return;
     }
     forward(incoming, outgoing);
-  });
+  }
 
-  server.on('upgrade', (incoming, socket, head) => {
+  function handleUpgrade(incoming, socket, head) {
     socket.on('error', () => socket.destroy());
     if (!matchesHost(incoming)) {
       rejectUpgrade(socket, 421);
@@ -74,17 +177,23 @@ export function createPublicTunnelRelay({ publicOrigin, credential, tls, maxStre
     } else {
       rejectUpgrade(socket, 400);
     }
-  });
+  }
 
-  // HTTPS server.close() does not close its upgraded WebSocket connections.
-  server.closeTunnel = () => {
+  function close() {
     closed = true;
     control?.terminate();
     for (const entry of active) entry.fail(503);
     for (const socket of websocket.clients) socket.terminate();
     websocket.close();
+  }
+
+  return {
+    request: handleRequest,
+    upgrade: handleUpgrade,
+    close,
+    expired: (cutoff) => !control && disconnectedAt <= cutoff,
+    renew: () => { if (!control) disconnectedAt = Date.now(); },
   };
-  return server;
 
   function matchesHost(incoming) {
     return incoming.headers.host?.toLowerCase() === origin.host.toLowerCase();
@@ -113,6 +222,7 @@ export function createPublicTunnelRelay({ publicOrigin, credential, tls, maxStre
         channel.on('message', () => channel.terminate());
         channel.once('close', () => {
           control = undefined;
+          disconnectedAt = Date.now();
           for (const entry of active) entry.fail(502);
         });
         channel.send('ready');

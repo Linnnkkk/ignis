@@ -11,14 +11,14 @@ import { Readable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
 import { connectPublicTunnel } from './connector.mjs';
-import { createPublicTunnelRelay } from './relay.mjs';
+import { createManagedPublicRelay, createPublicTunnelRelay } from './relay.mjs';
 import { tunnelPath, WebSocket, WebSocketServer } from './transport.mjs';
 
 const credential = randomBytes(32).toString('base64url');
 const digest = 'Digest username="fixture", realm="Vitreus", nonce="fixture-nonce", uri="/echo?name=a%2Fb", response="fixture"';
 const challenge = 'Digest realm="Vitreus", nonce="fixture-nonce", qop="auth"';
 const lookup = (hostname, options, callback) => {
-  if (hostname !== 'vitreus.test') return callback(new Error('Unexpected test hostname'));
+  if (!/^(?:[a-f0-9]{32}\.)?vitreus\.test$/.test(hostname)) return callback(new Error('Unexpected test hostname'));
   if (options.all) callback(null, [{ address: '127.0.0.1', family: 4 }]);
   else callback(null, '127.0.0.1', 4);
 };
@@ -29,7 +29,7 @@ function createCertificate() {
   const cert = join(directory, 'cert.pem');
   try {
     execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
-      '-subj', '/CN=vitreus.test', '-addext', 'subjectAltName=DNS:vitreus.test', '-keyout', key, '-out', cert],
+      '-subj', '/CN=vitreus.test', '-addext', 'subjectAltName=DNS:vitreus.test,DNS:*.vitreus.test', '-keyout', key, '-out', cert],
     { stdio: 'ignore' });
     return { key: readFileSync(key), cert: readFileSync(cert) };
   } finally {
@@ -108,6 +108,90 @@ async function fixture(t, options = {}) {
 }
 
 const tls = createCertificate();
+
+test('managed HTTPS relay allocates isolated addresses and reclaims unused capacity', { timeout: 8000 }, async (t) => {
+  const port = await reservePort();
+  const publicOrigin = `https://vitreus.test:${port}`;
+  const relay = createManagedPublicRelay({ publicOrigin, tls });
+  await listen(relay, port);
+  const connections = [];
+  const origins = [];
+  t.after(async () => {
+    for (const connection of connections) connection.close();
+    relay.closeTunnel();
+    await Promise.all(connections.map((connection) => connection.closed));
+    await Promise.all([relay, ...origins].map((server) => {
+      server.closeAllConnections();
+      return new Promise((resolve) => server.close(resolve));
+    }));
+  });
+
+  async function visit(url, options) {
+    const client = request(url, { ca: tls.cert, lookup, ...options });
+    const received = once(client, 'response');
+    client.end();
+    const [response] = await received;
+    return { status: response.statusCode, headers: response.headers, body: await readBody(response) };
+  }
+  const allocate = (secret = randomBytes(32).toString('base64url'), headers) =>
+    visit(`${publicOrigin}/api/v1/shares`, { method: 'POST', headers: { Authorization: `Bearer ${secret}`, ...headers } });
+  assert.equal((await allocate(undefined, { Origin: 'https://unrelated.test' })).status, 400);
+  assert.equal((await allocate('invalid')).status, 401);
+  const leases = [];
+  for (let i = 0; i < 3; i++) {
+    const credential = randomBytes(32).toString('base64url');
+    const result = await allocate(credential);
+    assert.equal(result.status, 201);
+    assert.equal(result.headers['cache-control'], 'private, no-store');
+    const lease = JSON.parse(result.body);
+    assert.equal(lease.credential, undefined);
+    assert.match(new URL(lease.relayUrl).hostname, /^[a-f0-9]{32}\.vitreus\.test$/);
+    leases.push({ ...lease, credential });
+  }
+  assert.equal(new Set(leases.map((lease) => lease.relayUrl)).size, 3);
+  assert.equal(new Set(leases.map((lease) => lease.credential)).size, 3);
+  assert.equal((await allocate()).status, 429);
+
+  const [first, second, unused] = leases;
+  async function connect(lease, body) {
+    const origin = createServer((_, res) => res.end(body));
+    origins.push(origin);
+    const localPort = await listen(origin);
+    const connection = await connectPublicTunnel({ ...lease, lookup, ca: tls.cert,
+      localOrigin: `http://127.0.0.1:${localPort}` });
+    connections.push(connection);
+    return connection;
+  }
+  await assert.rejects(connect({ ...second, credential: first.credential }, 'wrong device'), /401/);
+  const firstConnection = await connect(first, 'first device');
+  await connect(second, 'second device');
+  assert.equal((await visit(first.relayUrl)).body, 'first device');
+  assert.equal((await visit(second.relayUrl)).body, 'second device');
+  const wrongHost = await visit(first.relayUrl, {
+    servername: new URL(first.relayUrl).hostname, headers: { Host: new URL(second.relayUrl).host },
+  });
+  assert.equal(wrongHost.status, 421);
+
+  const clockStart = Date.now();
+  const clock = t.mock.method(Date, 'now', () => clockStart + 121_000);
+  try {
+    assert.equal((await allocate()).status, 201);
+    assert.equal((await visit(unused.relayUrl)).status, 404);
+    assert.equal((await visit(second.relayUrl)).body, 'second device');
+  } finally {
+    clock.mock.restore();
+  }
+  firstConnection.close();
+  await firstConnection.closed;
+  for (let i = 0; i < 20; i++) {
+    if ((await visit(first.relayUrl)).status === 503) break;
+    await delay(20);
+  }
+  assert.equal((await visit(first.relayUrl)).status, 503);
+  assert.deepEqual(JSON.parse((await allocate(first.credential)).body), { relayUrl: first.relayUrl });
+  await connect(first, 'reopened device');
+  assert.equal((await visit(first.relayUrl)).body, 'reopened device');
+});
 
 test('provisioned registration over verified TLS and strict configured origins', { timeout: 8000 }, async (t) => {
   const env = await fixture(t, { tls });

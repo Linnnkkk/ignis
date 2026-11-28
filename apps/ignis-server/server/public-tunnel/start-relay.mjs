@@ -1,5 +1,5 @@
 import { readFile } from 'node:fs/promises';
-import { createPublicTunnelRelay } from './relay.mjs';
+import { createManagedPublicRelay, createPublicTunnelRelay } from './relay.mjs';
 
 async function main() {
   const {
@@ -10,15 +10,17 @@ async function main() {
     VITREUS_RELAY_HOST: host = '0.0.0.0',
     VITREUS_RELAY_PORT: portOverride,
   } = process.env;
-  if (!publicOrigin || !certificateFile || !keyFile || !credentialFile) {
-    throw new Error('Set VITREUS_RELAY_ORIGIN, VITREUS_RELAY_CERT_FILE, VITREUS_RELAY_KEY_FILE and VITREUS_RELAY_CREDENTIAL_FILE');
+  const managed = process.env.VITREUS_RELAY_MANAGED === '1';
+  if (!publicOrigin || !certificateFile || !keyFile || (managed ? credentialFile : !credentialFile)) {
+    throw new Error('Set the relay origin and TLS files, and choose either managed mode or a credential file');
   }
   const port = Number(portOverride ?? (new URL(publicOrigin).port || 443));
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Invalid relay port');
-  const [cert, key, credential] = await Promise.all([
-    readFile(certificateFile), readFile(keyFile), readFile(credentialFile, 'utf8'),
-  ]);
-  const server = createPublicTunnelRelay({ publicOrigin, credential: credential.trim(), tls: { cert, key } });
+  const [cert, key] = await Promise.all([readFile(certificateFile), readFile(keyFile)]);
+  const options = { publicOrigin, tls: { cert, key } };
+  const server = managed ? createManagedPublicRelay(options) : createPublicTunnelRelay({
+    ...options, credential: (await readFile(credentialFile, 'utf8')).trim(),
+  });
   await new Promise((resolve, reject) => {
     server.once('error', reject);
     server.listen(port, host, () => {

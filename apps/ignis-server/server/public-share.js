@@ -1,3 +1,4 @@
+const { randomBytes } = require("node:crypto");
 const { open } = require("node:fs/promises");
 const { join } = require("node:path");
 const { listenPublicIngress } = require("./public-ingress");
@@ -7,7 +8,11 @@ async function readRelayConfig(dataRoot) {
   const credential = process.env.VITREUS_PUBLIC_RELAY_CREDENTIAL;
   if (relayUrl !== undefined || credential !== undefined) return { relayUrl, credential };
 
-  const file = await open(join(dataRoot, "public-relay.json"), "r");
+  const file = await open(join(dataRoot, "public-relay.json"), "r").catch((error) => {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  });
+  if (!file) return null;
   try {
     const stat = await file.stat();
     if (!stat.isFile() || stat.size > 2048) throw new Error("Invalid relay configuration file");
@@ -20,7 +25,38 @@ async function readRelayConfig(dataRoot) {
   }
 }
 
+async function requestManagedRelay(origin, credential, signal) {
+  const provider = new URL(origin);
+  if (provider.protocol !== "https:" || provider.origin !== origin) throw new Error("Invalid relay provider");
+  const response = await fetch(new URL("/api/v1/shares", provider), {
+    method: "POST",
+    headers: { Authorization: `Bearer ${credential}` },
+    redirect: "error",
+    signal: AbortSignal.any([signal, AbortSignal.timeout(4000)]),
+  });
+  if (response.status !== 201 || !response.body) {
+    await response.body?.cancel();
+    throw new Error("Relay allocation failed");
+  }
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of response.body) {
+    size += chunk.byteLength;
+    if (size > 2048) throw new Error("Invalid relay allocation");
+    chunks.push(chunk);
+  }
+  const config = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  const relay = new URL(config.relayUrl);
+  const suffix = `.${provider.hostname}`;
+  if (!relay.hostname.endsWith(suffix) || relay.port !== provider.port ||
+      !/^[a-f0-9]{32}$/.test(relay.hostname.slice(0, -suffix.length))) {
+    throw new Error("Invalid managed relay origin");
+  }
+  return { relayUrl: config.relayUrl, credential };
+}
+
 function setupPublicShare(app, wss, localServer, isSharing, dataRoot) {
+  const managedCredential = randomBytes(32).toString("base64url");
   let active;
 
   function stop() {
@@ -56,9 +92,16 @@ function setupPublicShare(app, wss, localServer, isSharing, dataRoot) {
     if (active || !isSharing()) return res.sendStatus(409);
     const session = { abort: new AbortController() };
     active = session;
+    let requestingManagedRelay = false;
     try {
-      const { relayUrl, credential } = await readRelayConfig(dataRoot);
+      let config = await readRelayConfig(dataRoot);
+      const provider = process.env.VITREUS_PUBLIC_RELAY_PROVIDER;
+      if (config === null && provider) {
+        requestingManagedRelay = true;
+        config = await requestManagedRelay(provider, managedCredential, session.abort.signal);
+      }
       if (session.abort.signal.aborted) return res.sendStatus(409);
+      const { relayUrl, credential } = config ?? {};
       const url = new URL(relayUrl);
       if (url.protocol !== "https:" || typeof relayUrl !== "string" ||
           url.origin !== relayUrl.replace(/\/$/, "") || typeof credential !== "string" ||
@@ -98,8 +141,12 @@ function setupPublicShare(app, wss, localServer, isSharing, dataRoot) {
       await connect();
       return active === session ? res.json(status()) : res.sendStatus(409);
     } catch {
-      if (active === session) stop();
-      return res.sendStatus(session.ingress ? 502 : 503);
+      if (active !== session) return res.sendStatus(409);
+      stop();
+      if (!session.url && !requestingManagedRelay) {
+        return res.status(503).json({ ...status(), error: "relay-not-configured" });
+      }
+      return res.status(502).json({ ...status(), error: "relay-unavailable" });
     }
   });
   return { stop };

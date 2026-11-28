@@ -6,7 +6,7 @@
 //      所以 bundle 放到同样深度：out/apps/ignis-server/server/index.js
 //      伴随文件（build-info.json、assets/、静态目录）也复制到对应位置
 //   3. 手机沙箱里布置为：ignis/apps/ignis-server/server/index.js + ignis/packages/{ui,shim}/dist/...
-const { execSync } = require("child_process");
+const { execFileSync, execSync } = require("child_process");
 const fs = require("fs");
 const path = require("path");
 
@@ -15,19 +15,27 @@ const { forkVersion, fork } = require("./scripts/vitreus-fork-version");
 const ROOT = __dirname;
 const OUT = path.join(ROOT, "ohos-out");
 const SERVER_DIR = path.join(OUT, "apps", "ignis-server", "server");
+const relayProvider = process.env.VITREUS_PUBLIC_RELAY_PROVIDER;
+if (relayProvider) {
+  const url = new URL(relayProvider);
+  if (url.protocol !== "https:" || url.origin !== relayProvider) {
+    throw new TypeError("VITREUS_PUBLIC_RELAY_PROVIDER must be a bare HTTPS origin");
+  }
+}
 
 fs.rmSync(OUT, { recursive: true, force: true });
 fs.mkdirSync(SERVER_DIR, { recursive: true });
 
 // 1. esbuild bundle（fsevents 是 macOS 可选依赖，Linux/OHOS 不装不打包）
-execSync(
-  `npx esbuild apps/ignis-server/server/index.js ` +
-    `--bundle --platform=node --format=cjs ` +
-    `--outfile=${JSON.stringify(path.join(SERVER_DIR, "index.js"))} ` +
-    `--external:fsevents --loader:.node=empty ` +
-    `--define:process.env.IGNIS_ALLOW_LAN_PROXY='"true"'`,
-  { stdio: "inherit", cwd: ROOT },
-);
+const bundleArgs = [
+  "esbuild", "apps/ignis-server/server/index.js", "--bundle", "--platform=node", "--format=cjs",
+  `--outfile=${path.join(SERVER_DIR, "index.js")}`, "--external:fsevents", "--loader:.node=empty",
+  '--define:process.env.IGNIS_ALLOW_LAN_PROXY="true"',
+];
+if (relayProvider) {
+  bundleArgs.push(`--define:process.env.VITREUS_PUBLIC_RELAY_PROVIDER=${JSON.stringify(relayProvider)}`);
+}
+execFileSync("npx", bundleArgs, { stdio: "inherit", cwd: ROOT });
 
 // 2. 运行时伴随文件（__dirname 相对读取的）
 // build-info.json 不复制仓库里的过期产物——以根 package.json 版本为准现场生成
