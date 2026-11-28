@@ -11,3 +11,24 @@ Setup, configuration, and operations documentation is at **[ignis.thiefling.com/
 - [Settings](https://ignis.thiefling.com/docs/using/settings/) and [Hardening](https://ignis.thiefling.com/docs/security/hardening/)
 
 To build the image from source, run `docker compose up` against the [`docker-compose.yml`](docker-compose.yml) in this directory.
+
+## Vitreus public relay
+
+A relay serves one Vitreus device at a configured HTTPS origin. Run the relay on a host that can accept incoming HTTPS and WebSocket connections. Use a publicly trusted certificate that covers the origin and keep the private key and connector credential readable only by the relay account.
+
+From a checkout with the Ignis runtime dependencies available, generate a connector credential and start the relay:
+
+```bash
+umask 077
+node -e 'process.stdout.write(require("node:crypto").randomBytes(32).toString("base64url"))' > ./vitreus-relay.credential
+
+VITREUS_RELAY_ORIGIN=https://relay.example.com:8443 \
+VITREUS_RELAY_CERT_FILE=/path/to/fullchain.pem \
+VITREUS_RELAY_KEY_FILE=/path/to/privkey.pem \
+VITREUS_RELAY_CREDENTIAL_FILE=./vitreus-relay.credential \
+node apps/ignis-server/server/public-tunnel/start-relay.mjs
+```
+
+In Vitreus, start Server Mode, enter the same HTTPS origin and connector credential in Public Access, and connect. Share the HTTPS link with visitors. They sign in with the Server Mode username and password. Closing Public Access or stopping Server Mode disconnects the device and makes the link return `503` until the device reconnects.
+
+TLS terminates at the relay, which can read forwarded traffic. Use a relay you trust. Restart the relay after renewing its certificate so it loads the updated certificate files.
