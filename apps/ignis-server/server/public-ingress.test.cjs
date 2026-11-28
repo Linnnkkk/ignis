@@ -1,0 +1,67 @@
+const assert = require("node:assert/strict");
+const { createHash } = require("node:crypto");
+const { test } = require("node:test");
+const { WebSocket, WebSocketServer } = require("ws");
+const { setCredentials } = require("./digest-auth");
+const { listenPublicIngress } = require("./public-ingress");
+
+function md5(text) {
+  return createHash("md5").update(text).digest("hex");
+}
+
+function digest(challenge, path, count) {
+  const { realm, nonce } = Object.fromEntries(Array.from(challenge.matchAll(/(realm|nonce)="([^"]+)"/g),
+    ([, name, value]) => [name, value]));
+  const nc = count.toString(16).padStart(8, "0");
+  const response = md5(`${md5(`test:${realm}:test-password`)}:${nonce}:${nc}:example:auth:${md5(`GET:${path}`)}`);
+  return `Digest username="test", realm="${realm}", nonce="${nonce}", uri="${path}", qop=auth, nc=${nc}, cnonce="example", response="${response}"`;
+}
+
+test("isolated origin authenticates loopback callers and blocks privileged routes", async () => {
+  let calls = 0;
+  const publicOrigin = "https://vitreus.test";
+  const wss = new WebSocketServer({ noServer: true });
+  wss.on("connection", (socket) => socket.send("synthetic sync"));
+  const ingress = await listenPublicIngress({
+    app: (_req, res) => { calls++; res.end("synthetic note"); },
+    publicOrigin,
+    wss,
+  });
+  const connect = (headers) => new Promise((resolve, reject) => {
+    const client = new WebSocket(ingress.localOrigin.replace("http:", "ws:") + "/ws?vault=test", { headers });
+    client.once("error", reject);
+    client.once("message", (message) => { client.close(); resolve(String(message)); });
+  });
+  const local = (path, headers) => fetch(ingress.localOrigin + path, { headers });
+  const note = "/api/fs/readFile?vault=test&path=note.md";
+  try {
+    assert.equal((await local(note)).status, 403);
+    setCredentials("test", "test-password");
+    const challenge = await local(note, { "Sec-Fetch-Site": "cross-site" });
+    assert.equal(challenge.status, 401);
+    const auth = challenge.headers.get("WWW-Authenticate");
+    assert.match(auth, /^Digest /);
+    assert.equal((await local(note, { Authorization: digest(auth, "/", 1) })).status, 401);
+    for (const path of ["/api/admin/lan-share", "/api/proxy", "/%61pi/admin/ai-lan", "/api/fs/../../api/admin/lan-share", "/api/vault/webdav/visibility"]) {
+      assert.equal((await local(path, { Authorization: digest(auth, path, 1) })).status, 403, path);
+    }
+    assert.equal((await local(note, { Origin: "https://elsewhere.test" })).status, 403);
+    assert.equal(calls, 0);
+    const success = await local(note, { Authorization: digest(auth, note, 1), Origin: publicOrigin });
+    assert.equal(success.status, 200);
+    assert.equal(await success.text(), "synthetic note");
+    const session = success.headers.get("Set-Cookie");
+    assert.match(session, /^__Host-vitreus-sync=.*; Secure; HttpOnly; SameSite=Strict$/);
+    const cookie = session.split(";", 1)[0];
+    await assert.rejects(connect({ Origin: publicOrigin }), /401/);
+    await assert.rejects(connect({ Origin: "https://elsewhere.test", Cookie: cookie }), /403/);
+    await assert.rejects(connect({ Origin: publicOrigin, Cookie: cookie + "abc" }), /401/);
+    assert.equal(await connect({ Origin: publicOrigin, Cookie: cookie }), "synthetic sync");
+    assert.equal(calls, 1);
+    assert.equal((await local(note, { Authorization: digest(auth, note, 1) })).status, 401);
+    assert.equal(calls, 1);
+  } finally {
+    setCredentials(null, null);
+    ingress.close();
+  }
+});

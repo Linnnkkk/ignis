@@ -55,7 +55,7 @@ function listenOn(app, port, tlsOpts) {
   });
 }
 
-async function enable(app, wss, user, pass, portHint, useTls = false, ips = []) {
+async function enable(app, wss, user, pass, portHint, useTls, ips, onDisable) {
   // TLS：先取证书（SAN 不覆盖当前 IP 时会换新证书，此时必须重启 serverB 才生效）
   let tlsOpts = null;
   if (useTls) {
@@ -70,7 +70,7 @@ async function enable(app, wss, user, pass, portHint, useTls = false, ips = []) 
   }
   // 凭证 / TLS 档位变更 → 换血重启（关旧再开新）
   if (state.server) {
-    await disable();
+    await disable(onDisable);
   }
   digestAuth.setCredentials(user, pass);
 
@@ -100,7 +100,8 @@ async function enable(app, wss, user, pass, portHint, useTls = false, ips = []) 
   return status();
 }
 
-function disable() {
+function disable(onDisable) {
+  onDisable();
   return new Promise((resolve) => {
     if (!state.server) {
       return resolve(status());
@@ -130,7 +131,7 @@ function loopbackOnly(req, res, next) {
   return res.status(403).send("403 loopback only");
 }
 
-function setupLanShare(app, wss) {
+function setupLanShare(app, wss, onDisable = () => {}) {
   app.get("/api/admin/lan-share", loopbackOnly, (req, res) => {
     res.json(status());
   });
@@ -145,19 +146,20 @@ function setupLanShare(app, wss) {
         return res.status(400).json({ error: "user and pass (>=4 chars) required" });
       }
       const ipList = Array.isArray(ips) ? ips.map(String).filter(tlsCert.isIPv4) : [];
-      enable(app, wss, String(user), String(pass), Number(port) || 0, tls === true, ipList)
+      enable(app, wss, String(user), String(pass), Number(port) || 0, tls === true, ipList, onDisable)
         .then((st) => res.json(st))
         .catch((e) => res.status(500).json({ error: String(e && e.message || e) }));
       return;
     }
 
     if (action === "disable") {
-      disable().then((st) => res.json(st));
+      disable(onDisable).then((st) => res.json(st));
       return;
     }
 
     res.status(400).json({ error: "bad action" });
   });
+  return { status };
 }
 
 module.exports = { setupLanShare };

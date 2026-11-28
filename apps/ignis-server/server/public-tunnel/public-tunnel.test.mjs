@@ -1,0 +1,352 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { createHash, randomBytes } from 'node:crypto';
+import { once } from 'node:events';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { request } from 'node:https';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { Readable } from 'node:stream';
+import { setTimeout as delay } from 'node:timers/promises';
+import { test } from 'node:test';
+import { connectPublicTunnel } from './connector.mjs';
+import { createPublicTunnelRelay } from './relay.mjs';
+import { tunnelPath, WebSocket, WebSocketServer } from './transport.mjs';
+
+const credential = randomBytes(32).toString('base64url');
+const digest = 'Digest username="fixture", realm="Vitreus", nonce="fixture-nonce", uri="/echo?name=a%2Fb", response="fixture"';
+const challenge = 'Digest realm="Vitreus", nonce="fixture-nonce", qop="auth"';
+const lookup = (hostname, options, callback) => {
+  if (hostname !== 'vitreus.test') return callback(new Error('Unexpected test hostname'));
+  if (options.all) callback(null, [{ address: '127.0.0.1', family: 4 }]);
+  else callback(null, '127.0.0.1', 4);
+};
+
+function createCertificate() {
+  const directory = mkdtempSync(join(tmpdir(), 'vitreus-loopback-'));
+  const key = join(directory, 'key.pem');
+  const cert = join(directory, 'cert.pem');
+  try {
+    execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
+      '-subj', '/CN=vitreus.test', '-addext', 'subjectAltName=DNS:vitreus.test', '-keyout', key, '-out', cert],
+    { stdio: 'ignore' });
+    return { key: readFileSync(key), cert: readFileSync(cert) };
+  } finally {
+    rmSync(directory, { recursive: true });
+  }
+}
+
+async function listen(server, port = 0) {
+  server.listen(port, '127.0.0.1');
+  await once(server, 'listening');
+  return server.address().port;
+}
+
+async function reservePort() {
+  const server = createServer();
+  const port = await listen(server);
+  await new Promise((resolve) => server.close(resolve));
+  return port;
+}
+
+async function hashBody(body) {
+  const hash = createHash('sha256');
+  for await (const chunk of body) hash.update(chunk);
+  return hash.digest('hex');
+}
+
+async function readBody(body) {
+  const chunks = [];
+  for await (const chunk of body) chunks.push(chunk);
+  return Buffer.concat(chunks).toString();
+}
+
+async function fixture(t, options = {}) {
+  const tls = options.tls ?? createCertificate();
+  const port = await reservePort();
+  const publicOrigin = `https://vitreus.test:${port}`;
+  const local = createServer();
+  const localPort = await listen(local);
+  const relay = createPublicTunnelRelay({ publicOrigin, credential, tls, ...options.relay });
+  await listen(relay, port);
+  let connector;
+  t.after(async () => {
+    connector?.close();
+    relay.closeTunnel();
+    await connector?.closed;
+    local.closeAllConnections();
+    relay.closeAllConnections();
+    await Promise.all([local, relay].map((server) => new Promise((resolve) => server.close(resolve))));
+  });
+  return {
+    local,
+    publicOrigin,
+    publicHost: `vitreus.test:${port}`,
+    connect(config) {
+      return connectPublicTunnel({
+        relayUrl: publicOrigin, localOrigin: `http://127.0.0.1:${localPort}`, credential,
+        ca: tls.cert, lookup, ...config,
+      }).then((connection) => {
+        connector = connection;
+        return connection;
+      });
+    },
+    request(path, opts = {}, body) {
+      const client = request(`${publicOrigin}${path}`, { ca: tls.cert, lookup, ...opts });
+      const response = once(client, 'response').then(([message]) => message);
+      if (body) body.pipe(client);
+      else client.end();
+      return { client, response };
+    },
+    openWebSocket(path, { protocols = [], ...config } = {}) {
+      return new WebSocket(`${publicOrigin.replace('https:', 'wss:')}${path}`, protocols, {
+        ca: tls.cert, lookup, ...config,
+      });
+    },
+  };
+}
+
+const tls = createCertificate();
+
+test('provisioned registration over verified TLS and strict configured origins', { timeout: 8000 }, async (t) => {
+  const env = await fixture(t, { tls });
+  const unavailable = await env.request('/').response;
+  assert.equal(unavailable.statusCode, 503);
+  assert.equal(unavailable.headers['cache-control'], 'private, no-store');
+  await assert.rejects(env.connect({ credential: randomBytes(32).toString('base64url') }), /401/);
+  await assert.rejects(env.connect({ ca: undefined }), /self.signed/i);
+  await assert.rejects(env.connect({ relayUrl: env.publicOrigin.replace('https:', 'ws:') }), /bare tunnel origin/);
+  await assert.rejects(env.connect({ localOrigin: 'http://192.0.2.5:8912' }), /loopback ingress/);
+  await assert.rejects(env.connect({ localOrigin: 'http://127.0.0.1:8912/other' }), /bare tunnel origin/);
+  const pendingAbort = new AbortController();
+  const pending = env.connect({ signal: pendingAbort.signal });
+  pendingAbort.abort();
+  await assert.rejects(pending, { name: 'AbortError' });
+  await assert.rejects(env.connect({ signal: pendingAbort.signal }), { name: 'AbortError' });
+  const activeAbort = new AbortController();
+  const connector = await env.connect({ signal: activeAbort.signal });
+  await assert.rejects(env.connect(), /409/);
+  const wrongHost = await env.request('/', {
+    servername: 'vitreus.test', headers: { Host: 'elsewhere.test' },
+  }).response;
+  assert.equal(wrongHost.statusCode, 421);
+  const reserved = await env.request(tunnelPath).response;
+  assert.equal(reserved.statusCode, 404);
+  activeAbort.abort();
+  await connector.closed;
+  connector.close();
+  connector.close();
+});
+
+test('HTTP preserves visitor Digest, sanitizes both hops, and streams upload and response', { timeout: 20_000 }, async (t) => {
+  const env = await fixture(t, { tls });
+  const observed = [];
+  let produced = 0;
+  const chunk = Buffer.alloc(64 * 1024, 65);
+  const count = 512;
+  env.local.on('request', (incoming, outgoing) => {
+    observed.push({ url: incoming.url, headers: incoming.headers });
+    if (incoming.headers.authorization !== digest) {
+      outgoing.writeHead(401, { 'WWW-Authenticate': challenge });
+      outgoing.end();
+      return;
+    }
+    outgoing.writeHead(200, {
+      'Cache-Control': 'public, max-age=3600', Connection: 'X-Origin-Hop',
+      'X-Origin-Hop': 'discard', 'X-Vitreus-Tunnel-Ticket': 'discard',
+      'Set-Cookie': ['a=1; Secure', 'b=2; Secure'],
+    });
+    incoming.pipe(outgoing);
+    incoming.on('data', (buffer) => { produced += buffer.length; });
+  });
+  await env.connect();
+  const url = '/echo?name=a%2Fb';
+  const unauthorized = await env.request(url).response;
+  assert.equal(unauthorized.statusCode, 401);
+  assert.equal(unauthorized.headers['www-authenticate'], challenge);
+  await readBody(unauthorized);
+
+  const expected = createHash('sha256');
+  for (let i = 0; i < count; i += 1) expected.update(chunk);
+  const source = Readable.from((function* () {
+    for (let i = 0; i < count; i += 1) yield chunk;
+  })());
+  const { response } = env.request(url, {
+    method: 'POST',
+    headers: {
+      Authorization: digest, Connection: 'X-Visitor-Hop, TE', 'X-Visitor-Hop': 'discard',
+      'X-Forwarded-Host': 'elsewhere.test', 'X-Vitreus-Tunnel-Ticket': 'discard',
+      'X-Vitreus-Tunnel-Client-IP': '192.0.2.100',
+      'Proxy-Authorization': 'Basic discard', TE: 'trailers',
+    },
+  }, source);
+  const result = await response;
+  assert.equal(result.statusCode, 200);
+  assert.equal(result.headers['cache-control'], 'private, no-store');
+  assert.deepEqual(result.headers['set-cookie'], ['a=1; Secure', 'b=2; Secure']);
+  assert.equal(result.headers['x-origin-hop'], undefined);
+  assert.equal(result.headers['x-vitreus-tunnel-ticket'], undefined);
+  await delay(100);
+  assert.ok(produced < count * chunk.length, 'paused visitor must backpressure the response and origin');
+  assert.equal(await hashBody(result), expected.digest('hex'));
+  assert.equal(produced, count * chunk.length);
+  const { headers } = observed[1];
+  assert.equal(observed[1].url, url);
+  assert.equal(headers.authorization, digest);
+  assert.equal(headers.host, env.publicHost);
+  assert.equal(headers['x-vitreus-tunnel-client-ip'], '127.0.0.1');
+  for (const key of ['x-visitor-hop', 'x-forwarded-host', 'x-vitreus-tunnel-ticket', 'proxy-authorization', 'te']) {
+    assert.equal(headers[key], undefined);
+  }
+});
+
+test('WebSocket upgrades relay origin 401 and forward protocol, messages, and close', { timeout: 8000 }, async (t) => {
+  const env = await fixture(t, { tls });
+  const localWs = new WebSocketServer({ noServer: true });
+  t.after(() => {
+    for (const socket of localWs.clients) socket.terminate();
+    localWs.close();
+  });
+  env.local.on('upgrade', (incoming, socket, head) => {
+    if (incoming.headers.authorization !== digest) {
+      socket.end(`HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nWWW-Authenticate: ${challenge}\r\nContent-Length: 0\r\n\r\n`);
+      return;
+    }
+    assert.equal(incoming.headers.host, env.publicHost);
+    localWs.handleUpgrade(incoming, socket, head, (ws) => {
+      ws.on('message', (message, binary) => ws.send(message, { binary }));
+    });
+  });
+  await env.connect();
+  const denied = env.openWebSocket('/echo?name=a%2Fb');
+  const [, denial] = await once(denied, 'unexpected-response');
+  assert.equal(denial.statusCode, 401);
+  assert.equal(denial.headers['www-authenticate'], challenge);
+  assert.equal(denial.headers['cache-control'], 'private, no-store');
+  const deniedClosed = once(denied, 'close');
+  denied.on('error', () => {});
+  denied.terminate();
+  await deniedClosed.catch(() => {});
+
+  const visitor = env.openWebSocket('/echo?name=a%2Fb', {
+    protocols: ['synthetic'], headers: { Authorization: digest },
+  });
+  const [[upgrade]] = await Promise.all([once(visitor, 'upgrade'), once(visitor, 'open')]);
+  assert.equal(upgrade.headers['cache-control'], 'private, no-store');
+  assert.equal(visitor.protocol, 'synthetic');
+  for (const message of ['text fixture', Buffer.alloc(128 * 1024, 117)]) {
+    const received = once(visitor, 'message');
+    visitor.send(message);
+    const [echo, binary] = await received;
+    assert.equal(binary, Buffer.isBuffer(message));
+    assert.deepEqual(echo, Buffer.from(message));
+  }
+  const closed = once(visitor, 'close');
+  visitor.close(4000, 'fixture done');
+  const [code, reason] = await closed;
+  assert.equal(code, 4000);
+  assert.equal(reason.toString(), 'fixture done');
+});
+
+test('HTTPS and WSS reach real public ingress with the visitor Digest challenge', { timeout: 8000 }, async (t) => {
+  const { listenPublicIngress } = await import('../public-ingress.js');
+  const { setCredentials } = await import('../digest-auth.js');
+  const env = await fixture(t, { tls });
+  const wss = new WebSocketServer({ noServer: true });
+  wss.on('connection', (socket) => socket.send('synthetic websocket'));
+  setCredentials('synthetic', 'synthetic-password');
+  t.after(() => {
+    setCredentials(null, null);
+    for (const socket of wss.clients) socket.terminate();
+    wss.close();
+  });
+  const ingress = await listenPublicIngress({
+    publicOrigin: env.publicOrigin,
+    app: (_incoming, outgoing) => outgoing.end('synthetic note'),
+    wss,
+  });
+  t.after(() => ingress.close());
+  await env.connect({ localOrigin: ingress.localOrigin });
+  const path = '/api/fs/readFile?vault=synthetic&path=note%2Emd';
+  const challenge = await env.request(path).response;
+  assert.equal(challenge.statusCode, 401);
+  await readBody(challenge);
+  const { realm, nonce } = Object.fromEntries(Array.from(challenge.headers['www-authenticate']
+    .matchAll(/(realm|nonce)="([^"]+)"/g), ([, name, value]) => [name, value]));
+  const auth = (target, nc) => {
+    const md5 = (value) => createHash('md5').update(value).digest('hex');
+    const response = md5(`${md5(`synthetic:${realm}:synthetic-password`)}:${nonce}:${nc}:fixture:auth:${md5(`GET:${target}`)}`);
+    return `Digest username="synthetic", realm="${realm}", nonce="${nonce}", uri="${target}", qop=auth, nc=${nc}, cnonce="fixture", response="${response}"`;
+  };
+  const publicNote = await env.request(path, { headers: { Authorization: auth(path, '00000001') } }).response;
+  assert.equal(publicNote.statusCode, 200);
+  assert.equal(await readBody(publicNote), 'synthetic note');
+  const admin = await env.request('/api/admin/lan-share', {
+    headers: { Authorization: auth('/api/admin/lan-share', '00000002') },
+  }).response;
+  assert.equal(admin.statusCode, 403);
+  await readBody(admin);
+
+  const ws = env.openWebSocket('/ws', {
+    origin: env.publicOrigin, headers: { Authorization: auth('/ws', '00000002') },
+  });
+  const [message] = await once(ws, 'message');
+  assert.equal(message.toString(), 'synthetic websocket');
+  const closed = once(ws, 'close');
+  ws.close();
+  await closed;
+});
+
+test('attachment timeout frees a slot and rejects the stale ticket', { timeout: 8000 }, async (t) => {
+  const env = await fixture(t, { tls, relay: { maxStreams: 1, attachTimeoutMs: 75 } });
+  const headers = { Authorization: `Bearer ${credential}` };
+  const control = env.openWebSocket(tunnelPath, { headers });
+  const [ready] = await once(control, 'message');
+  assert.equal(ready.toString(), 'ready');
+  const notification = once(control, 'message');
+  const visitor = env.request('/first');
+  const [ticket] = await notification;
+  assert.match(ticket.toString(), /^[a-f0-9]{32}$/);
+  const expired = await visitor.response;
+  assert.equal(expired.statusCode, 504);
+  await readBody(expired);
+
+  const stale = env.openWebSocket(tunnelPath, {
+    headers: { ...headers, 'X-Vitreus-Tunnel-Ticket': ticket.toString() },
+  });
+  const [error] = await once(stale, 'error');
+  assert.match(error.message, /404/);
+  const secondNotification = once(control, 'message');
+  const next = env.request('/second');
+  const [nextTicket] = await secondNotification;
+  assert.notEqual(nextTicket.toString(), ticket.toString());
+  const controlClosed = once(control, 'close');
+  control.terminate();
+  await controlClosed;
+  assert.equal((await next.response).statusCode, 502);
+});
+
+test('visitor cancellation releases relay capacity and closes the loopback origin socket', { timeout: 8000 }, async (t) => {
+  const env = await fixture(t, { tls, relay: { maxStreams: 1 } });
+  let closed;
+  env.local.on('request', (incoming, outgoing) => {
+    if (incoming.url === '/held') {
+      closed = once(outgoing, 'close');
+      outgoing.write('waiting');
+    } else {
+      outgoing.end('released');
+    }
+  });
+  await env.connect();
+  const held = env.request('/held');
+  const heldResponse = await held.response;
+  assert.equal(heldResponse.statusCode, 200);
+  const busy = await env.request('/').response;
+  assert.equal(busy.statusCode, 503);
+  await readBody(busy);
+  held.client.destroy();
+  await closed;
+  const next = await env.request('/').response;
+  assert.equal(await readBody(next), 'released');
+});

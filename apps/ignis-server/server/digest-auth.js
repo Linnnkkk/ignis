@@ -5,6 +5,7 @@
 // 未设置凭证 = 纯本地模式，中间件完全放行，行为与从前一致；
 // 回环请求（壳层 WebView 走 127.0.0.1）同样放行——只有局域网来的请求需要验身。
 const crypto = require("crypto");
+const { isIP } = require("node:net");
 
 const REALM = "vitreus-lan";
 const NONCE_TTL = 90 * 1000; // 短时效；过期走 stale 换发，浏览器无感重试
@@ -110,13 +111,19 @@ function parseDigestParams(rest) {
   return out;
 }
 
-function createDigestAuth() {
+function createDigestAuth({ publicIngress = false } = {}) {
   return function digestAuth(req, res, next) {
     const creds = getCredentials();
-    const ip = req.ip || "";
+    const forwardedIp = req.headers["x-vitreus-tunnel-client-ip"];
+    const ip = publicIngress
+      ? "public-tunnel:" + (typeof forwardedIp === "string" && isIP(forwardedIp) ? forwardedIp : "unknown")
+      : req.ip || "";
 
-    // 未配置凭证（纯本地模式）或回环请求：直接放行
-    if (!creds || isLoopback(ip)) {
+    if (publicIngress && !creds) {
+      return res.status(403).send("Public access is disabled");
+    }
+    // Existing local WebView and LAN behavior stays on the default middleware path.
+    if (!publicIngress && (!creds || isLoopback(ip))) {
       return next();
     }
 
@@ -142,7 +149,9 @@ function createDigestAuth() {
 
     const p = parseDigestParams(h.slice(h.indexOf(" ") + 1));
     const rec = issuedNonces.get(p.nonce);
-    if (!p.response || !p.username) {
+    if (!p.response || !p.username || (publicIngress && (
+      p.uri !== req.url || p.qop !== "auth" || !p.cnonce || !/^[0-9a-f]{8}$/i.test(p.nc || "")
+    ))) {
       res.set("WWW-Authenticate", challenge(false));
       return res.status(401).send("401 Unauthorized");
     }

@@ -446,7 +446,8 @@ const wss = setupWebSocket(server, {
 vaultLifecycle.setWss(wss);
 
 // 伺服器模式：动态 serverB（0.0.0.0 + Digest）管理 API（仅回环，ArkTS 壳层调用）
-require("./lan-share").setupLanShare(app, wss);
+const lanShare = require("./lan-share").setupLanShare(app, wss, () => publicShare.stop());
+const publicShare = require("./public-share").setupPublicShare(app, wss, server, () => lanShare.status().running);
 const aiLanService = require("./ai-lan-admin").setupAiLan(app, config, undefined, serviceVaults);
 setupServiceVaults(app, serviceVaults, () => aiLanService.status().access.vaultIds);
 
@@ -491,6 +492,7 @@ writeCoalescer.onFlushGiveUp((absPath) => {
 async function gracefulShutdown(signal) {
   console.log(`\n[ignis] Received ${signal}, shutting down gracefully...`);
 
+  publicShare.stop();
   await aiLanService.disable();
   await flushAll();
   await shutdownPlugins();
