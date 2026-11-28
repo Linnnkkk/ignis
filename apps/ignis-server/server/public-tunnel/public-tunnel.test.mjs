@@ -6,7 +6,7 @@ import nodeTls from 'node:tls';
 import express from 'express';
 import { setupPublicShare } from '../public-share.js';
 import { once } from 'node:events';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { Agent, request } from 'node:https';
 import { tmpdir } from 'node:os';
@@ -304,6 +304,100 @@ test('an unprovisioned app obtains its managed HTTPS address on first enable', {
   assert.equal(newAddress.status, 401);
   assert.match(newAddress.headers.get('www-authenticate'), /^Digest /);
   await newAddress.text();
+});
+
+test('in-app quick tunnel publishes the ingress without any relay and restarts after it exits', { timeout: 20_000 }, async (t) => {
+  const { setCredentials } = await import('../digest-auth.js');
+  const dataRoot = mkdtempSync(join(tmpdir(), 'vitreus-local-tunnel-'));
+  // A cleared private relay file must not block the in-app tunnel.
+  writeFileSync(join(dataRoot, 'public-relay.json'), '{}');
+  const runs = [];
+  let current;
+  const binding = {
+    start(args) {
+      if (current) return 1;
+      const list = args.split('\x1f');
+      const option = (name) => list[list.indexOf(name) + 1];
+      const [host, port] = option('--metrics').split(':');
+      const run = { origin: option('--url'), hostname: `device-${runs.length + 1}.trycloudflare.com` };
+      run.metrics = createServer((request, response) => {
+        if (request.url === '/ready') return response.end('{}');
+        if (request.url === '/quicktunnel') return response.end(JSON.stringify({ hostname: run.hostname }));
+        response.statusCode = 404;
+        response.end();
+      }).listen(Number(port), host);
+      runs.push(run);
+      current = run;
+      return 0;
+    },
+    stop() {
+      current?.metrics.close();
+      current = undefined;
+    },
+    running: () => (current ? 1 : 0),
+  };
+  t.mock.method(process, '_linkedBinding', (name) => {
+    if (name !== 'vitreus_tunnel') throw new Error('No such binding');
+    return binding;
+  });
+  const app = express();
+  app.use(express.json());
+  app.get('/api/fs/readFile', (_, response) => response.send('synthetic note'));
+  const local = createServer(app);
+  const wss = new WebSocketServer({ noServer: true });
+  const share = setupPublicShare(app, wss, local, () => true, dataRoot);
+  t.after(async () => {
+    share.stop();
+    wss.close();
+    setCredentials(null, null);
+    rmSync(dataRoot, { recursive: true });
+    local.closeAllConnections();
+    await new Promise((resolve) => local.close(resolve));
+  });
+  setCredentials('synthetic', 'synthetic-password');
+  const localPort = await listen(local);
+  const endpoint = `http://127.0.0.1:${localPort}/api/admin/public-share`;
+  const action = (value) => fetch(endpoint, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: value }),
+  });
+  // Plays the part of cloudflared: forwards visitors to the --url origin.
+  const visit = (path, headers) => fetch(runs.at(-1).origin + path, { headers });
+
+  const enabled = await action('enable');
+  assert.equal(enabled.status, 200);
+  assert.deepEqual(await enabled.json(), { enabled: true, running: true, url: 'https://device-1.trycloudflare.com' });
+  const path = '/api/fs/readFile?vault=synthetic&path=note.md';
+  const challenge = await visit(path);
+  assert.equal(challenge.status, 401);
+  await challenge.text();
+  const { realm, nonce } = Object.fromEntries(Array.from(challenge.headers.get('www-authenticate').matchAll(/(realm|nonce)="([^"]+)"/g),
+    ([, name, value]) => [name, value]));
+  const md5 = (value) => createHash('md5').update(value).digest('hex');
+  const digest = md5(`${md5(`synthetic:${realm}:synthetic-password`)}:${nonce}:00000001:fixture:auth:${md5(`GET:${path}`)}`);
+  const authorization = `Digest username="synthetic", realm="${realm}", nonce="${nonce}", uri="${path}", qop=auth, nc=00000001, cnonce="fixture", response="${digest}"`;
+  const note = await visit(path, { Authorization: authorization });
+  assert.equal(await note.text(), 'synthetic note');
+  const admin = await visit('/api/admin/public-share');
+  assert.equal(admin.status, 403);
+  await admin.text();
+  const foreign = await visit(path, { Authorization: authorization, Origin: 'https://evil.example' });
+  assert.equal(foreign.status, 403);
+  await foreign.text();
+
+  binding.stop();
+  let recovered;
+  for (let attempt = 0; attempt < 120; attempt++) {
+    const state = await (await fetch(endpoint)).json();
+    if (state.running && state.url !== 'https://device-1.trycloudflare.com') {
+      recovered = state.url;
+      break;
+    }
+    await delay(100);
+  }
+  assert.equal(recovered, 'https://device-2.trycloudflare.com');
+
+  assert.deepEqual(await (await action('disable')).json(), { enabled: false, running: false, url: '' });
+  assert.equal(binding.running(), 0);
 });
 
 test('provisioned registration over verified TLS and strict configured origins', { timeout: 8000 }, async (t) => {

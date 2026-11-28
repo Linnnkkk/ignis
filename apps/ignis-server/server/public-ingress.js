@@ -43,6 +43,9 @@ function allowsOrigin(req, publicOrigin) {
   return !req.headers.origin || req.headers.origin === publicOrigin;
 }
 
+// publicOrigin may be a function when the address is only known after the tunnel starts.
+const originOf = (publicOrigin) => (typeof publicOrigin === "function" ? publicOrigin() : publicOrigin);
+
 // Bind an isolated listener for the connector. The normal local server trusts
 // loopback; only the authenticated, shared routes may enter it from here.
 async function listenPublicIngress({ app, wss, publicOrigin }) {
@@ -74,7 +77,7 @@ async function listenPublicIngress({ app, wss, publicOrigin }) {
   }
 
   const server = http.createServer({ maxHeaderSize: 16384 }, (req, res) => {
-    if (!canServe(publicPath(req.url), req.method) || !allowsOrigin(req, publicOrigin)) {
+    if (!canServe(publicPath(req.url), req.method) || !allowsOrigin(req, originOf(publicOrigin))) {
       res.writeHead(403).end();
       return;
     }
@@ -94,7 +97,7 @@ async function listenPublicIngress({ app, wss, publicOrigin }) {
     socket.once("close", () => sockets.delete(socket));
   });
   server.on("upgrade", (req, socket, head) => {
-    if (publicPath(req.url) !== "/ws" || req.headers.origin !== publicOrigin) {
+    if (publicPath(req.url) !== "/ws" || req.headers.origin !== originOf(publicOrigin)) {
       socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
       return;
     }
