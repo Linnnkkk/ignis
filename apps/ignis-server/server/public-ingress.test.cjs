@@ -48,6 +48,11 @@ test("isolated origin authenticates loopback callers and blocks privileged route
       assert.equal((await local(path, { Authorization: digest(auth, path, 1) })).status, 403, path);
     }
     assert.equal((await local(note, { Origin: "https://elsewhere.test" })).status, 403);
+    const plugins = "/api/plugins";
+    assert.equal((await local(plugins)).status, 401);
+    for (const path of [plugins, plugins + "/test/enable"]) {
+      assert.equal((await fetch(ingress.localOrigin + path, { method: "POST" })).status, 403);
+    }
     assert.equal(calls, 0);
     const success = await local(note, { Authorization: digest(auth, note, 1), Origin: publicOrigin });
     assert.equal(success.status, 200);
@@ -61,7 +66,8 @@ test("isolated origin authenticates loopback callers and blocks privileged route
     assert.equal(await connect({ Origin: publicOrigin, Cookie: cookie }), "synthetic sync");
     assert.equal(calls, 1);
     assert.equal((await local(note, { Authorization: digest(auth, note, 1) })).status, 401);
-    assert.equal(calls, 1);
+    assert.equal((await local(plugins, { Authorization: digest(auth, plugins, 2) })).status, 200);
+    assert.equal(calls, 2);
   } finally {
     setCredentials(null, null);
     ingress.close();

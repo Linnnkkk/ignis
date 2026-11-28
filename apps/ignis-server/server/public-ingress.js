@@ -31,7 +31,7 @@ function canServe(path, method) {
   if (prefix === "api") {
     if (group === "fs") return FS_ROUTES.has(operation) && rest.length === 0;
     if (group === "vault") return VAULT_ROUTES.has(operation) && rest.length === 0;
-    return ["bootstrap", "version"].includes(group) && !operation &&
+    return ["bootstrap", "plugins", "version"].includes(group) && !operation && rest.length === 0 &&
       (method === "GET" || method === "HEAD");
   }
   if (prefix === "admin" || prefix === "ws") return false;
