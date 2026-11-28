@@ -27,25 +27,26 @@ function setupPublicShare(app, wss, localServer, isSharing) {
 
   app.get("/api/admin/public-share", isLocal, (_req, res) => res.json(status()));
   app.post("/api/admin/public-share", isLocal, async (req, res) => {
-    const { action, relayUrl, credential } = req.body || {};
+    const { action } = req.body || {};
     if (action === "disable") {
       stop();
       return res.json(status());
     }
-    if (action !== "enable" || typeof relayUrl !== "string" || typeof credential !== "string") {
-      return res.sendStatus(400);
-    }
+    if (action !== "enable") return res.sendStatus(400);
+    if (active || !isSharing()) return res.sendStatus(409);
+    const relayUrl = process.env.VITREUS_PUBLIC_RELAY_URL;
+    const credential = process.env.VITREUS_PUBLIC_RELAY_CREDENTIAL;
+    if (!relayUrl || !credential) return res.sendStatus(503);
     let url;
     try {
       url = new URL(relayUrl);
     } catch {
-      return res.sendStatus(400);
+      return res.sendStatus(503);
     }
     if (url.protocol !== "https:" || url.origin !== relayUrl.replace(/\/$/, "") ||
         !/^[A-Za-z0-9_-]{43,128}$/.test(credential)) {
-      return res.sendStatus(400);
+      return res.sendStatus(503);
     }
-    if (active || !isSharing()) return res.sendStatus(409);
     const session = { abort: new AbortController(), url: url.origin };
     active = session;
     try {
