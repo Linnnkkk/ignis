@@ -19,7 +19,11 @@ async function readRelayConfig(dataRoot) {
     const buffer = Buffer.alloc(2049);
     const { bytesRead } = await file.read(buffer, 0, buffer.length, 0);
     if (bytesRead > 2048) throw new Error("Invalid relay configuration file");
-    return JSON.parse(buffer.toString("utf8", 0, bytesRead));
+    const config = JSON.parse(buffer.toString("utf8", 0, bytesRead));
+    if (!config || typeof config !== "object" || Array.isArray(config)) {
+      throw new Error("Invalid relay configuration file");
+    }
+    return config;
   } finally {
     await file.close();
   }

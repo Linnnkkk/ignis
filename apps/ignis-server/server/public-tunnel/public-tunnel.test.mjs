@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
+import dns from 'node:dns';
+import nodeTls from 'node:tls';
+import express from 'express';
+import { setupPublicShare } from '../public-share.js';
 import { once } from 'node:events';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
@@ -191,6 +195,90 @@ test('managed HTTPS relay allocates isolated addresses and reclaims unused capac
   assert.deepEqual(JSON.parse((await allocate(first.credential)).body), { relayUrl: first.relayUrl });
   await connect(first, 'reopened device');
   assert.equal((await visit(first.relayUrl)).body, 'reopened device');
+});
+
+test('an unprovisioned app obtains its managed HTTPS address on first enable', {
+  timeout: 8000, skip: !nodeTls.setDefaultCACertificates && 'requires Node 22.19+ for fixture CA configuration',
+}, async (t) => {
+  const { setCredentials } = await import('../digest-auth.js');
+  const dataRoot = mkdtempSync(join(tmpdir(), 'vitreus-managed-app-'));
+  const port = await reservePort();
+  const publicOrigin = `https://vitreus.test:${port}`;
+  const relay = createManagedPublicRelay({ publicOrigin, tls });
+  const app = express();
+  app.use(express.json());
+  app.get('/api/fs/readFile', (_, response) => response.send('synthetic note'));
+  const local = createServer(app);
+  const wss = new WebSocketServer({ noServer: true });
+  const share = setupPublicShare(app, wss, local, () => true, dataRoot);
+  const certificates = nodeTls.getCACertificates('default');
+  const originalProvider = process.env.VITREUS_PUBLIC_RELAY_PROVIDER;
+  const originalLookup = dns.lookup;
+  t.mock.method(dns, 'lookup', (hostname, options, callback) => {
+    if (hostname === 'vitreus.test' || hostname.endsWith('.vitreus.test')) return lookup(hostname, options, callback);
+    return originalLookup(hostname, options, callback);
+  });
+  t.after(async () => {
+    share.stop();
+    relay.closeTunnel();
+    wss.close();
+    setCredentials(null, null);
+    nodeTls.setDefaultCACertificates(certificates);
+    if (originalProvider === undefined) delete process.env.VITREUS_PUBLIC_RELAY_PROVIDER;
+    else process.env.VITREUS_PUBLIC_RELAY_PROVIDER = originalProvider;
+    rmSync(dataRoot, { recursive: true });
+    await Promise.all([local, relay].map((server) => {
+      server.closeAllConnections();
+      return new Promise((resolve) => server.close(resolve));
+    }));
+  });
+  nodeTls.setDefaultCACertificates([...certificates, tls.cert.toString()]);
+  process.env.VITREUS_PUBLIC_RELAY_PROVIDER = publicOrigin;
+  setCredentials('synthetic', 'synthetic-password');
+  await listen(relay, port);
+  const localPort = await listen(local);
+  const endpoint = `http://127.0.0.1:${localPort}/api/admin/public-share`;
+  const action = (value) => fetch(endpoint, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: value }),
+  });
+  async function enable() {
+    const response = await action('enable');
+    const state = await response.json();
+    assert.equal(response.status, 200, JSON.stringify(state));
+    assert.equal(state.running, true);
+    assert.match(new URL(state.url).hostname, /^[a-f0-9]{32}\.vitreus\.test$/);
+    return state.url;
+  }
+
+  const url = await enable();
+  const path = '/api/fs/readFile?vault=synthetic&path=note.md';
+  const challenge = await fetch(url + path);
+  assert.equal(challenge.status, 401);
+  await challenge.text();
+  const header = challenge.headers.get('www-authenticate');
+  const { realm, nonce } = Object.fromEntries(Array.from(header.matchAll(/(realm|nonce)="([^"]+)"/g),
+    ([, name, value]) => [name, value]));
+  const md5 = (value) => createHash('md5').update(value).digest('hex');
+  const digest = md5(`${md5(`synthetic:${realm}:synthetic-password`)}:${nonce}:00000001:fixture:auth:${md5(`GET:${path}`)}`);
+  const authorization = `Digest username="synthetic", realm="${realm}", nonce="${nonce}", uri="${path}", qop=auth, nc=00000001, cnonce="fixture", response="${digest}"`;
+  const note = await fetch(url + path, { headers: { Authorization: authorization } });
+  assert.equal(note.status, 200);
+  assert.equal(await note.text(), 'synthetic note');
+  const admin = await fetch(url + '/api/admin/public-share');
+  assert.equal(admin.status, 403);
+  await admin.text();
+  const disabled = await action('disable');
+  assert.deepEqual(await disabled.json(), { enabled: false, running: false, url: '' });
+  let status;
+  for (let attempt = 0; attempt < 20; attempt++) {
+    const response = await fetch(url + path);
+    status = response.status;
+    await response.text();
+    if (status === 503) break;
+    await delay(20);
+  }
+  assert.equal(status, 503);
+  assert.equal(await enable(), url);
 });
 
 test('provisioned registration over verified TLS and strict configured origins', { timeout: 8000 }, async (t) => {
