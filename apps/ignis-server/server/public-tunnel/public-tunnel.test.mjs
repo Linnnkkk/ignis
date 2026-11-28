@@ -282,6 +282,12 @@ test('HTTPS and WSS reach real public ingress with the visitor Digest challenge'
   const publicNote = await env.request(path, { headers: { Authorization: auth(path, '00000001') } }).response;
   assert.equal(publicNote.statusCode, 200);
   assert.equal(await readBody(publicNote), 'synthetic note');
+  const [session] = publicNote.headers['set-cookie'];
+  assert.match(session, /^__Host-vitreus-sync=.*; Secure; HttpOnly; SameSite=Strict$/);
+  const cookie = session.split(';', 1)[0];
+  const cookieOnly = await env.request(path, { headers: { Cookie: cookie } }).response;
+  assert.equal(cookieOnly.statusCode, 401);
+  await readBody(cookieOnly);
   const admin = await env.request('/api/admin/lan-share', {
     headers: { Authorization: auth('/api/admin/lan-share', '00000002') },
   }).response;
@@ -289,7 +295,7 @@ test('HTTPS and WSS reach real public ingress with the visitor Digest challenge'
   await readBody(admin);
 
   const ws = env.openWebSocket('/ws', {
-    origin: env.publicOrigin, headers: { Authorization: auth('/ws', '00000002') },
+    origin: env.publicOrigin, headers: { Cookie: cookie },
   });
   const [message] = await once(ws, 'message');
   assert.equal(message.toString(), 'synthetic websocket');
