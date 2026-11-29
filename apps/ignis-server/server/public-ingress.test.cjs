@@ -94,3 +94,35 @@ test("authenticated browser entry opens the selected server vault", async () => 
     ingress.close();
   }
 });
+
+test("signed-in visitors report page visibility so WebDAV polling follows them", async () => {
+  const reached = [];
+  const publicOrigin = "https://vitreus.test";
+  const ingress = await listenPublicIngress({
+    app: (req, res) => { reached.push(`${req.method} ${req.url}`); res.end("{}"); },
+    publicOrigin,
+    wss: new WebSocketServer({ noServer: true }),
+  });
+  const path = "/api/vault/webdav/visibility";
+  const post = (target, headers = {}) => fetch(ingress.localOrigin + target, {
+    method: "POST", headers: { "Content-Type": "application/json", ...headers }, body: "{}",
+  });
+  try {
+    setCredentials("test", "test-password");
+    const challenge = await post(path);
+    assert.equal(challenge.status, 401);
+    const { realm, nonce } = Object.fromEntries(Array.from(challenge.headers.get("WWW-Authenticate")
+      .matchAll(/(realm|nonce)="([^"]+)"/g), ([, name, value]) => [name, value]));
+    const response = md5(`${md5(`test:${realm}:test-password`)}:${nonce}:00000001:example:auth:${md5(`POST:${path}`)}`);
+    const authorization = `Digest username="test", realm="${realm}", nonce="${nonce}", uri="${path}", qop=auth, nc=00000001, cnonce="example", response="${response}"`;
+    assert.equal((await post(path, { Authorization: authorization, Origin: publicOrigin })).status, 200);
+    assert.deepEqual(reached, [`POST ${path}`]);
+    for (const other of ["/api/vault/webdav", "/api/vault/webdav/visibility/x", "/api/vault/webdav/connect"]) {
+      assert.equal((await post(other)).status, 403, other);
+    }
+    assert.equal((await post(path, { "Sec-Fetch-Site": "cross-site" })).status, 403);
+  } finally {
+    setCredentials(null, null);
+    ingress.close();
+  }
+});

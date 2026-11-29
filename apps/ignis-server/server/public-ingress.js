@@ -30,7 +30,11 @@ function canServe(path, method) {
   const [, prefix, group, operation, ...rest] = path.toLowerCase().split("/");
   if (prefix === "api") {
     if (group === "fs") return FS_ROUTES.has(operation) && rest.length === 0;
-    if (group === "vault") return VAULT_ROUTES.has(operation) && rest.length === 0;
+    if (group === "vault") {
+      // Visitors report page visibility so a WebDAV vault keeps polling while they read it.
+      if (operation === "webdav") return method === "POST" && rest.length === 1 && rest[0] === "visibility";
+      return VAULT_ROUTES.has(operation) && rest.length === 0;
+    }
     return ["bootstrap", "plugins", "version"].includes(group) && !operation && rest.length === 0 &&
       (method === "GET" || method === "HEAD");
   }

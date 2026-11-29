@@ -55,7 +55,7 @@ function listenOn(app, port, tlsOpts) {
   });
 }
 
-async function enable(app, wss, user, pass, portHint, useTls, ips, onDisable) {
+async function enable(app, wss, user, pass, portHint, useTls, ips) {
   // TLS：先取证书（SAN 不覆盖当前 IP 时会换新证书，此时必须重启 serverB 才生效）
   let tlsOpts = null;
   if (useTls) {
@@ -69,8 +69,10 @@ async function enable(app, wss, user, pass, portHint, useTls, ips, onDisable) {
     return status();
   }
   // 凭证 / TLS 档位变更 → 换血重启（关旧再开新）
+  // A restart is not a shutdown: public sharing keeps its own ingress and
+  // picks up the new credentials, so it must not be stopped here.
   if (state.server) {
-    await disable(onDisable);
+    await disable(() => {});
   }
   digestAuth.setCredentials(user, pass);
 
@@ -146,7 +148,7 @@ function setupLanShare(app, wss, onDisable = () => {}) {
         return res.status(400).json({ error: "user and pass (>=4 chars) required" });
       }
       const ipList = Array.isArray(ips) ? ips.map(String).filter(tlsCert.isIPv4) : [];
-      enable(app, wss, String(user), String(pass), Number(port) || 0, tls === true, ipList, onDisable)
+      enable(app, wss, String(user), String(pass), Number(port) || 0, tls === true, ipList)
         .then((st) => res.json(st))
         .catch((e) => res.status(500).json({ error: String(e && e.message || e) }));
       return;

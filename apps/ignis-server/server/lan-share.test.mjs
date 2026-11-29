@@ -16,6 +16,7 @@ const { setupLanShare } = require("./lan-share.js");
 let main;
 let mainPort;
 let wss;
+let publicStops = 0;
 
 function api(method, body) {
   return new Promise((resolve, reject) => {
@@ -43,7 +44,7 @@ beforeAll(async () => {
   app.get("/ping", (req, res) => res.send("pong"));
   wss = new WebSocketServer({ noServer: true });
   wss.on("connection", (ws) => ws.send("hello"));
-  setupLanShare(app, wss);
+  setupLanShare(app, wss, () => { publicStops++; });
   main = http.createServer(app);
   await new Promise((r) => main.listen(0, "127.0.0.1", r));
   mainPort = main.address().port;
@@ -114,5 +115,16 @@ describe("lan-share TLS", () => {
       }).on("error", reject);
     });
     expect(plainBody).toBe("pong");
+  });
+
+  it("keeps public sharing through TLS or credential restarts and stops it only on disable", async () => {
+    publicStops = 0;
+    const on = await api("POST", { action: "enable", user: "u", pass: "pass1", tls: false });
+    await api("POST", { action: "enable", user: "u", pass: "pass1", tls: true, ips: ["127.0.0.1"], port: on.json.port });
+    await api("POST", { action: "enable", user: "u", pass: "pass2", tls: true, ips: ["127.0.0.1"], port: on.json.port });
+    expect(publicStops).toBe(0);
+    const off = await api("POST", { action: "disable" });
+    expect(off.json.running).toBe(false);
+    expect(publicStops).toBe(1);
   });
 });
