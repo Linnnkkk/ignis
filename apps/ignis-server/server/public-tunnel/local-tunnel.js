@@ -74,7 +74,7 @@ async function startOnce(binding, localOrigin, signal, logFile, deadline) {
   }
   const metrics = `http://127.0.0.1:${await freePort()}`;
   const args = [
-    "tunnel", "--no-autoupdate", "--protocol", "http2", "--grace-period", "1s",
+    "tunnel", "--no-autoupdate", "--protocol", "auto", "--grace-period", "1s",
     "--metrics", metrics.slice("http://".length), "--url", localOrigin,
   ];
   if (logFile) args.push("--logfile", logFile);

@@ -319,7 +319,7 @@ test('in-app quick tunnel publishes the ingress without any relay and restarts a
       const list = args.split('\x1f');
       const option = (name) => list[list.indexOf(name) + 1];
       const [host, port] = option('--metrics').split(':');
-      const run = { origin: option('--url'), hostname: `device-${runs.length + 1}.trycloudflare.com` };
+      const run = { origin: option('--url'), protocol: option('--protocol'), hostname: `device-${runs.length + 1}.trycloudflare.com` };
       run.metrics = createServer((request, response) => {
         if (request.url === '/ready') return response.end('{}');
         if (request.url === '/quicktunnel') return response.end(JSON.stringify({ hostname: run.hostname }));
@@ -366,6 +366,8 @@ test('in-app quick tunnel publishes the ingress without any relay and restarts a
   const enabled = await action('enable');
   assert.equal(enabled.status, 200);
   assert.deepEqual(await enabled.json(), { enabled: true, running: true, url: 'https://device-1.trycloudflare.com' });
+  // QUIC first, HTTP/2 only where UDP is blocked: forced HTTP/2 crawled at ~30 KB/s and dropped under load.
+  assert.equal(runs[0].protocol, 'auto');
   const path = '/api/fs/readFile?vault=synthetic&path=note.md';
   const challenge = await visit(path);
   assert.equal(challenge.status, 401);
