@@ -400,6 +400,65 @@ test('in-app quick tunnel publishes the ingress without any relay and restarts a
   assert.equal(binding.running(), 0);
 });
 
+// cloudflared returns from main() when trycloudflare.com refuses a new tunnel (429).
+async function enableWithRefusals(t, refusals) {
+  const dataRoot = mkdtempSync(join(tmpdir(), 'vitreus-local-tunnel-'));
+  let starts = 0;
+  let current;
+  const binding = {
+    start(args) {
+      if (current) return 1;
+      starts++;
+      if (starts <= refusals) return 0; // exited before registering
+      const list = args.split('\x1f');
+      const [host, port] = list[list.indexOf('--metrics') + 1].split(':');
+      const hostname = `device-${starts}.trycloudflare.com`;
+      current = createServer((request, response) => {
+        if (request.url === '/ready') return response.end('{}');
+        if (request.url === '/quicktunnel') return response.end(JSON.stringify({ hostname }));
+        response.statusCode = 404;
+        response.end();
+      }).listen(Number(port), host);
+      return 0;
+    },
+    stop() {
+      current?.close();
+      current = undefined;
+    },
+    running: () => (current ? 1 : 0),
+  };
+  t.mock.method(process, '_linkedBinding', () => binding);
+  const app = express();
+  app.use(express.json());
+  const local = createServer(app);
+  const wss = new WebSocketServer({ noServer: true });
+  const share = setupPublicShare(app, wss, local, () => true, dataRoot);
+  t.after(async () => {
+    share.stop();
+    wss.close();
+    rmSync(dataRoot, { recursive: true });
+    await new Promise((resolve) => local.close(resolve));
+  });
+  const response = await fetch(`http://127.0.0.1:${await listen(local)}/api/admin/public-share`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'enable' }),
+  });
+  return { status: response.status, body: await response.json(), starts: () => starts };
+}
+
+test('in-app quick tunnel asks again when trycloudflare refuses a new tunnel', { timeout: 20_000 }, async (t) => {
+  const { status, body, starts } = await enableWithRefusals(t, 2);
+  assert.equal(status, 200);
+  assert.deepEqual(body, { enabled: true, running: true, url: 'https://device-3.trycloudflare.com' });
+  assert.equal(starts(), 3);
+});
+
+test('in-app quick tunnel reports a refusal after three attempts', { timeout: 20_000 }, async (t) => {
+  const { status, body, starts } = await enableWithRefusals(t, 3);
+  assert.equal(status, 502);
+  assert.deepEqual(body, { enabled: false, running: false, url: '', error: 'relay-unavailable' });
+  assert.equal(starts(), 3);
+});
+
 test('provisioned registration over verified TLS and strict configured origins', { timeout: 8000 }, async (t) => {
   const env = await fixture(t, { tls });
   const unavailable = await env.request('/').response;
