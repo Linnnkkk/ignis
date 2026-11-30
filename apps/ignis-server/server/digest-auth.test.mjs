@@ -41,7 +41,8 @@ describe("digest-auth stale nonce", () => {
     const ch = first.res.headers["WWW-Authenticate"];
     expect(call(mw, { authorization: authHeader(ch, 1) }).nexted).toBe(true);
 
-    vi.advanceTimersByTime(100 * 1000);
+    // Expires only after sitting unused for longer than the idle limit.
+    vi.advanceTimersByTime(11 * 60 * 1000);
 
     const a = call(mw, { authorization: authHeader(ch, 2) });
     const b = call(mw, { authorization: authHeader(ch, 3) });
@@ -51,6 +52,62 @@ describe("digest-auth stale nonce", () => {
     // Retry with the fresh nonce succeeds.
     const fresh = a.res.headers["WWW-Authenticate"];
     expect(call(mw, { authorization: authHeader(fresh, 1) }).nexted).toBe(true);
+  });
+});
+
+describe("digest-auth nonce reuse over a slow link", () => {
+  afterEach(() => { vi.useRealTimers(); setCredentials(null); });
+
+  function login() {
+    setCredentials("u", "p");
+    const mw = createDigestAuth();
+    const ch = call(mw).res.headers["WWW-Authenticate"];
+    return { mw, ch, use: (nc) => call(mw, { authorization: authHeader(ch, nc) }) };
+  }
+
+  it("accepts concurrent requests that arrive out of order, once each", () => {
+    const { use } = login();
+    expect(use(3).nexted).toBe(true);
+    expect(use(1).nexted).toBe(true);
+    expect(use(2).nexted).toBe(true);
+    // A repeated nc is a replay.
+    const replay = use(2);
+    expect(replay.nexted).toBe(false);
+    expect(replay.res.headers["WWW-Authenticate"]).toContain('stale="true"');
+    expect(use(4).nexted).toBe(true);
+  });
+
+  it("rejects an nc older than the reorder window", () => {
+    const { use } = login();
+    expect(use(300).nexted).toBe(true);
+    expect(use(10).nexted).toBe(false);
+    expect(use(299).nexted).toBe(true);
+  });
+
+  it("keeps a nonce in use alive past the idle limit, then lets it expire when idle", () => {
+    vi.useFakeTimers();
+    const { use } = login();
+    expect(use(1).nexted).toBe(true);
+    vi.advanceTimersByTime(9 * 60 * 1000);
+    expect(use(2).nexted).toBe(true);
+    vi.advanceTimersByTime(9 * 60 * 1000);
+    expect(use(3).nexted).toBe(true);
+    vi.advanceTimersByTime(11 * 60 * 1000);
+    const idle = use(4);
+    expect(idle.nexted).toBe(false);
+    expect(idle.res.headers["WWW-Authenticate"]).toContain('stale="true"');
+  });
+
+  it("retires a nonce after twelve hours even while in use", () => {
+    vi.useFakeTimers();
+    const { use } = login();
+    let nc = 1;
+    for (let minutes = 0; minutes < 12 * 60; minutes += 9) {
+      expect(use(nc++).nexted).toBe(true);
+      vi.advanceTimersByTime(9 * 60 * 1000);
+    }
+    vi.advanceTimersByTime(60 * 1000);
+    expect(use(nc).res.headers["WWW-Authenticate"]).toContain('stale="true"');
   });
 });
 

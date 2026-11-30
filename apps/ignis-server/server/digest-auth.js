@@ -1,15 +1,40 @@
 // RFC 2617 Digest Auth —— LAN 共享模式专用鉴权（挑战应答，密码永不裸传）
 // v2（伺服器模式）：凭证动态化（lan-share.js 运行时注入，env 兜底保持兼容）
 //   + 失败锁定（5 次锁 60s，指数退避至 15min，按直连 IP 记账）
-//   + nonce 严格化（90s 时效 + nc 单调递增防重放 + stale=true 无感换发）
+//   + nonce 严格化（闲置 10 分钟过期、最长 12 小时 + 每个 nc 只能用一次防重放 + stale=true 无感换发）
 // 未设置凭证 = 纯本地模式，中间件完全放行，行为与从前一致；
 // 回环请求（壳层 WebView 走 127.0.0.1）同样放行——只有局域网来的请求需要验身。
 const crypto = require("crypto");
 const { isIP } = require("node:net");
 
 const REALM = "vitreus-lan";
-const NONCE_TTL = 90 * 1000; // 短时效；过期走 stale 换发，浏览器无感重试
-const issuedNonces = new Map(); // nonce -> { ts, lastNc }
+// 过期走 stale 换发，浏览器无感重试。但每次换发都要多一个来回，公网上一个来回就要一秒左右，
+// 所以按「闲置」计时：在用的 nonce 每次验证成功都续期，另设绝对上限。
+const NONCE_IDLE_MS = 10 * 60 * 1000;
+const NONCE_MAX_AGE_MS = 12 * 60 * 60 * 1000;
+// 浏览器并发请求共用一个 nonce、nc 依次递增，但经隧道转发后到达顺序会乱；
+// 所以不要求递增，只要求每个 nc 只用一次（最大值往下这么多个以内可以乱序到达）。
+const NC_WINDOW = 256;
+const issuedNonces = new Map(); // nonce -> { issued, used, maxNc, seenNc }
+
+function nonceExpired(rec, now) {
+  return now - rec.used > NONCE_IDLE_MS || now - rec.issued > NONCE_MAX_AGE_MS;
+}
+
+// 记录一次 nc；重复或早于窗口的 nc 视为重放，返回 false。
+function acceptNc(rec, nc) {
+  if (!Number.isFinite(nc) || nc <= 0 || nc <= rec.maxNc - NC_WINDOW || rec.seenNc.has(nc)) {
+    return false;
+  }
+  rec.seenNc.add(nc);
+  if (nc > rec.maxNc) {
+    rec.maxNc = nc;
+    for (const seen of rec.seenNc) {
+      if (seen <= nc - NC_WINDOW) rec.seenNc.delete(seen);
+    }
+  }
+  return true;
+}
 
 // 动态凭证：lan-share.js 运行时 setCredentials；未设置时兜底读 env（旧启动方式兼容）
 let runtimeCreds = null;
@@ -85,11 +110,11 @@ function newNonce() {
   const now = Date.now();
   if (issuedNonces.size > 512) {
     for (const [k, v] of issuedNonces) {
-      if (now - v.ts > NONCE_TTL) issuedNonces.delete(k);
+      if (nonceExpired(v, now)) issuedNonces.delete(k);
     }
   }
   const n = crypto.randomBytes(16).toString("hex");
-  issuedNonces.set(n, { ts: now, lastNc: 0 });
+  issuedNonces.set(n, { issued: now, used: now, maxNc: 0, seenNc: new Set() });
   return n;
 }
 
@@ -139,7 +164,7 @@ function createDigestAuth({ publicIngress = false } = {}) {
       ? parseDigestParams(h.slice(h.indexOf(" ") + 1)) : null;
     // Keep the presented nonce until its expiry can be reported as stale, not bad credentials.
     for (const [k, v] of issuedNonces) {
-      if (now - v.ts > NONCE_TTL && k !== supplied?.nonce) issuedNonces.delete(k);
+      if (nonceExpired(v, now) && k !== supplied?.nonce) issuedNonces.delete(k);
     }
 
     if (!h || !/^Digest\s/i.test(h)) {
@@ -184,21 +209,18 @@ function createDigestAuth({ publicIngress = false } = {}) {
       return res.status(401).send("401 Unauthorized");
     }
 
-    if (now - rec.ts > NONCE_TTL) {
+    if (nonceExpired(rec, now)) {
       // 不在此处删除：同一过期 nonce 上还有并发在途请求，交给顶部的定期清理
       res.set("WWW-Authenticate", challenge(true));
       return res.status(401).send("401 Stale Nonce");
     }
 
-    // nc 单调递增：同 nonce 的重复序号 = 重放，拒绝但带 stale 换发（正常浏览器不会撞）
-    const ncNum = parseInt(p.nc || "0", 16);
-    if (p.qop === "auth") {
-      if (!Number.isFinite(ncNum) || ncNum <= rec.lastNc) {
-        res.set("WWW-Authenticate", challenge(true));
-        return res.status(401).send("401 Stale Nonce");
-      }
-      rec.lastNc = ncNum;
+    // 同 nonce 的重复序号 = 重放，拒绝但带 stale 换发（正常浏览器不会撞）
+    if (p.qop === "auth" && !acceptNc(rec, parseInt(p.nc || "0", 16))) {
+      res.set("WWW-Authenticate", challenge(true));
+      return res.status(401).send("401 Stale Nonce");
     }
+    rec.used = now;
 
     recordSuccess(ip);
     return next();
