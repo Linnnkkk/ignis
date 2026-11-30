@@ -70,7 +70,11 @@ async function listenPublicIngress({ app, wss, publicOrigin }) {
       timingSafeEqual(Buffer.from(match[2], "hex"), Buffer.from(sign(match[1]), "hex"));
   }
   function guard(req, res, next) {
-    res.setHeader("Cache-Control", "private, no-store");
+    // Vault files (images, attachments) carry ETag/Last-Modified: let the visitor's
+    // browser keep them and revalidate, so an unchanged file costs a 304 instead of
+    // a full download over the tunnel. "private" keeps them out of shared caches.
+    res.setHeader("Cache-Control", publicPath(req.url)?.startsWith("/vault-files/")
+      ? "private, no-cache" : "private, no-store");
     authorize(req, {
       set(name, value) { res.setHeader(name, value); },
       status(status) {

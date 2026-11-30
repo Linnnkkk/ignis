@@ -659,6 +659,53 @@ test('HTTPS and WSS reach real public ingress with the visitor Digest challenge'
   await closed;
 });
 
+test('public ingress lets visitors revalidate vault files but never stores API responses', { timeout: 8000 }, async (t) => {
+  const { listenPublicIngress } = await import('../public-ingress.js');
+  const { setCredentials } = await import('../digest-auth.js');
+  const vault = mkdtempSync(join(tmpdir(), 'vitreus-ingress-cache-'));
+  writeFileSync(join(vault, 'photo.png'), randomBytes(2048));
+  const app = express();
+  app.use('/vault-files/synthetic', express.static(vault));
+  app.get('/api/fs/stat', (_, response) => response.json({ size: 1 }));
+  const wss = new WebSocketServer({ noServer: true });
+  setCredentials('synthetic', 'synthetic-password');
+  const ingress = await listenPublicIngress({ app, wss, publicOrigin: 'https://device.trycloudflare.com' });
+  t.after(() => {
+    ingress.close();
+    wss.close();
+    setCredentials(null, null);
+    rmSync(vault, { recursive: true });
+  });
+  const md5 = (value) => createHash('md5').update(value).digest('hex');
+  const challenge = await fetch(`${ingress.localOrigin}/api/fs/stat`);
+  await challenge.text();
+  const { realm, nonce } = Object.fromEntries(Array.from(challenge.headers.get('www-authenticate')
+    .matchAll(/(realm|nonce)="([^"]+)"/g), ([, name, value]) => [name, value]));
+  let nc = 0;
+  const get = (path, headers = {}) => {
+    const count = (++nc).toString(16).padStart(8, '0');
+    const response = md5(`${md5(`synthetic:${realm}:synthetic-password`)}:${nonce}:${count}:fixture:auth:${md5(`GET:${path}`)}`);
+    return fetch(ingress.localOrigin + path, { headers: { ...headers,
+      Authorization: `Digest username="synthetic", realm="${realm}", nonce="${nonce}", uri="${path}", qop=auth, nc=${count}, cnonce="fixture", response="${response}"` } });
+  };
+
+  const photo = await get('/vault-files/synthetic/photo.png');
+  assert.equal(photo.status, 200);
+  assert.equal((await photo.arrayBuffer()).byteLength, 2048);
+  assert.equal(photo.headers.get('cache-control'), 'private, no-cache');
+  const etag = photo.headers.get('etag');
+  assert.ok(etag);
+  // As the browser revalidates its cached copy (fetch() would add no-cache to a manual conditional request).
+  const again = await get('/vault-files/synthetic/photo.png', { 'If-None-Match': etag, 'Cache-Control': 'max-age=0' });
+  assert.equal(again.status, 304);
+  await again.arrayBuffer();
+
+  const api = await get('/api/fs/stat');
+  assert.equal(api.status, 200);
+  await api.text();
+  assert.equal(api.headers.get('cache-control'), 'private, no-store');
+});
+
 test('attachment timeout frees a slot and rejects the stale ticket', { timeout: 8000 }, async (t) => {
   const env = await fixture(t, { tls, relay: { maxStreams: 1, attachTimeoutMs: 75 } });
   const headers = { Authorization: `Bearer ${credential}` };
