@@ -2,6 +2,7 @@ import { showVaultManager } from "../ui-registry.js";
 import { vaultService } from "@ignis/services";
 import { sendRequest } from "../util/send-request.js";
 import { exportPdf } from "./pdf-export.js";
+import { fsShim } from "../fs/index.js";
 
 const listeners = new Map();
 
@@ -77,6 +78,17 @@ const syncHandlers = {
   policy: () => (isObsidian113Plus() ? Object.assign({}, FULL_POLICY()) : null),
 
   "plugin-script-root": () => null,
+
+  // Obsidian's "move to system trash": the vault adapter passes its full path.
+  trash: (fullPath) => {
+    const base = (window.__vaultConfig && window.__vaultConfig.path) || "/";
+    const path = typeof fullPath === "string" && fullPath.startsWith(base)
+      ? fullPath.slice(base.length)
+      : fullPath;
+    return typeof path === "string" && path.replace(/^\/+/, "") !== ""
+      ? fsShim._trashToBin(path)
+      : false;
+  },
 
   "file-url": () =>
     "/vault-files/" + encodeURIComponent(window.__currentVaultId || "") + "/",

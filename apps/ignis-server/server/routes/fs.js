@@ -40,6 +40,7 @@ const HEADLESS_HEADER = "x-vitreus-headless";
 const HEADLESS_WRITES = new Set([
   "POST /writeFile", "POST /writeFileChunk", "POST /appendFile", "POST /mkdir", "POST /rename",
   "POST /copyFile", "POST /utimes", "DELETE /unlink", "DELETE /rmdir", "DELETE /rm",
+  "POST /trash",
 ]);
 function isConfigPath(p) {
   if (typeof p !== "string") return false;
@@ -600,6 +601,99 @@ router.delete("/unlink", async (req, res) => {
   }
 });
 
+// POST /api/fs/trash {vault, path}: Obsidian's "move to system trash".
+// Local vaults: <vault root>/Vitreus 回收站/<vault>/<deleted on YYYY-MM-DD>/<path>,
+// visible in the file manager and emptied after TRASH_KEEP_DAYS. WebDAV vaults
+// answer 409 so the client falls back to the vault's own .trash.
+const TRASH_KEEP_DAYS = 30;
+const realFs = require("fs");
+
+function trashDay(date) {
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+}
+
+async function freeTrashTarget(target) {
+  const ext = path.extname(target);
+  const stem = target.slice(0, target.length - ext.length);
+
+  for (let n = 1; ; n++) {
+    const candidate = n === 1 ? target : `${stem} ${n}${ext}`;
+
+    try {
+      await realFs.promises.lstat(candidate);
+    } catch (e) {
+      if (e.code === "ENOENT") return candidate;
+      throw e;
+    }
+  }
+}
+
+router.post("/trash", async (req, res) => {
+  const resolved = guardPath(req, res, "body");
+
+  if (!resolved) {
+    return;
+  }
+
+  const rel = toRelative(req._vaultRoot, resolved);
+
+  if (!rel || backendForPath(resolved)) {
+    return res.status(409).json({ error: "Not available for this vault", code: "EREMOTE" });
+  }
+
+  try {
+    const day = path.join(config.vaultRoot, config.TRASH_BIN_NAME, req._vaultId, trashDay(new Date()));
+    const target = await freeTrashTarget(path.join(day, rel));
+
+    await flushPendingSubtree(resolved);
+    await supersedePendingSubtree(resolved, async () => {
+      await realFs.promises.mkdir(path.dirname(target), { recursive: true });
+      await realFs.promises.rename(resolved, target);
+    });
+
+    res.json({ ok: true });
+
+    applyToTree(req, { type: "deleted", path: rel });
+  } catch (e) {
+    res.status(e.code === "ENOENT" ? 404 : 500).json(sanitizeError(e));
+  }
+});
+
+// Drops day folders older than TRASH_KEEP_DAYS, then emptied vault folders.
+async function purgeTrashBin(now = new Date()) {
+  const bin = path.join(config.vaultRoot, config.TRASH_BIN_NAME);
+  const oldest = trashDay(new Date(now.getFullYear(), now.getMonth(), now.getDate() - TRASH_KEEP_DAYS));
+  let vaults;
+
+  try {
+    vaults = await realFs.promises.readdir(bin, { withFileTypes: true });
+  } catch {
+    return;
+  }
+
+  for (const vault of vaults) {
+    if (!vault.isDirectory()) continue;
+
+    const dir = path.join(bin, vault.name);
+
+    for (const day of await realFs.promises.readdir(dir).catch(() => [])) {
+      if (/^\d{4}-\d{2}-\d{2}$/.test(day) && day < oldest) {
+        await realFs.promises.rm(path.join(dir, day), { recursive: true, force: true }).catch(() => {});
+      }
+    }
+
+    if ((await realFs.promises.readdir(dir).catch(() => [null])).length === 0) {
+      await realFs.promises.rmdir(dir).catch(() => {});
+    }
+  }
+}
+
+setTimeout(() => {
+  purgeTrashBin().catch(() => {});
+  setInterval(() => purgeTrashBin().catch(() => {}), 24 * 60 * 60 * 1000).unref();
+}, 60 * 1000).unref();
+
 // DELETE /api/fs/rmdir?path=...
 router.delete("/rmdir", async (req, res) => {
   const resolved = guardPath(req, res);
@@ -993,3 +1087,4 @@ router.get("/download-zip", async (req, res) => {
 });
 
 module.exports = router;
+module.exports.purgeTrashBin = purgeTrashBin;

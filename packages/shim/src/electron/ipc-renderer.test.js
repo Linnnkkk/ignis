@@ -307,3 +307,27 @@ describe("the plugin-script-root channel", () => {
 });
 
 });
+
+describe("trash channel", () => {
+  beforeEach(() => {
+    vi.stubGlobal("window", { __vaultConfig: { id: "local-ob", path: "/" } });
+  });
+
+  it("hands the vault-relative path to the visible bin", async () => {
+    const { fsShim } = await import("../fs/index.js");
+    const spy = vi.spyOn(fsShim, "_trashToBin").mockReturnValue(true);
+
+    expect(ipcRenderer.sendSync("trash", "/sub/日记.md")).toBe(true);
+    expect(spy).toHaveBeenCalledWith("sub/日记.md");
+    spy.mockRestore();
+  });
+
+  it("never trashes the vault root", async () => {
+    const { fsShim } = await import("../fs/index.js");
+    const spy = vi.spyOn(fsShim, "_trashToBin").mockReturnValue(true);
+
+    expect(ipcRenderer.sendSync("trash", "/")).toBe(false);
+    expect(spy).not.toHaveBeenCalled();
+    spy.mockRestore();
+  });
+});

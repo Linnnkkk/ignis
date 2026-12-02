@@ -359,6 +359,11 @@ export const transport = {
     });
   },
 
+  // Moves a file or folder to the bin beside the vaults; throws when the server cannot (e.g. WebDAV vaults).
+  trashSync(path) {
+    requestSync("POST", "/trash", { path: normPath(path) }, { accept: JSON_TYPE });
+  },
+
   readFileSync(path, encoding) {
     const wantText = encoding === "utf8" || encoding === "utf-8";
     const xhr = requestSync(

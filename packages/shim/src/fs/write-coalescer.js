@@ -235,6 +235,23 @@ function flushAll() {
 }
 
 // Test-only: drop buffered writes and per-path tails.
+// A folder counts as unconfirmed while any file under it still has a write on its way.
+export function hasUnconfirmedWriteUnder(path) {
+  const norm = normalize(path);
+
+  if (hasUnconfirmedWrite(norm)) {
+    return true;
+  }
+
+  for (const key of [...pending.keys(), ...tails.keys()]) {
+    if (isPathInSubtree(key, norm)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 export function _reset() {
   for (const entry of pending.values()) {
     clearTimeout(entry.quiet);

@@ -31,6 +31,9 @@ try {
   console.error("[config] Failed to mount remote vaults:", e.message);
 }
 
+// Deleted notes go to this folder beside the vaults (see routes/fs.js /trash), so it is not a vault.
+const TRASH_BIN_NAME = "Vitreus 回收站";
+
 function discoverVaults() {
   // clean object. TODO: refactor to Map for more idiomatic code.
   const vaults = Object.create(null);
@@ -39,7 +42,7 @@ function discoverVaults() {
     const entries = fs.readdirSync(vaultRoot, { withFileTypes: true });
 
     for (const entry of entries) {
-      if (entry.name.startsWith(".")) {
+      if (entry.name.startsWith(".") || entry.name === TRASH_BIN_NAME) {
         continue;
       }
 
@@ -108,6 +111,7 @@ module.exports = {
   port: process.env.PORT || 8080,
   host: process.env.LISTEN_HOST || "127.0.0.1",
   vaultRoot,
+  TRASH_BIN_NAME,
   dataRoot,
   get vaults() {
     return vaults;

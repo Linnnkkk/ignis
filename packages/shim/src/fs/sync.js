@@ -12,6 +12,7 @@ import {
   enqueueMutation,
   enqueueWrite,
   hasPending,
+  hasUnconfirmedWriteUnder,
 } from "./write-coalescer.js";
 import { createUtimes } from "./utimes.js";
 import { createMutations } from "./mutations.js";
@@ -234,6 +235,28 @@ export function createFsSync(metadataCache, contentCache, transport) {
       enqueueWrite(resolved, transformed, encoding, applyResult, {
         silent: true,
       }).catch(() => {});
+    },
+
+    // Electron's "trash" channel: true once the server moved it to the visible bin.
+    // With a write still on its way, or when the server cannot, Obsidian falls
+    // back to the vault's .trash through the normal rename path.
+    trashSync(path) {
+      const resolved = resolvePath(path);
+
+      if (hasUnconfirmedWriteUnder(resolved)) {
+        return false;
+      }
+
+      try {
+        transport.trashSync(resolved);
+      } catch (e) {
+        console.warn("[shim:fs] trash to bin failed, using .trash:", resolved, e.message);
+        return false;
+      }
+
+      // Already gone on the server: only drop it from the caches.
+      commitRemove(resolved, () => Promise.resolve()).catch(() => {});
+      return true;
     },
 
     unlinkSync(path) {

@@ -499,3 +499,45 @@ describe("readFileSync existence", () => {
     );
   });
 });
+
+describe("trash to the visible bin", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  function setup() {
+    const deps = makeDeps();
+    deps.transport.trashSync = vi.fn();
+    const fs = createFsSync(deps.metadataCache, deps.contentCache, deps.transport);
+    return { deps, fs };
+  }
+
+  it("moves through the server and drops the folder from the cache", () => {
+    const { deps, fs } = setup();
+    deps.store.set(resolvePath("proj"), { type: "directory" });
+    deps.store.set(resolvePath("proj/a.md"), { type: "file" });
+
+    expect(fs.trashSync("proj")).toBe(true);
+
+    expect(deps.transport.trashSync).toHaveBeenCalledWith(resolvePath("proj"));
+    expect(deps.store.has(resolvePath("proj"))).toBe(false);
+    expect(deps.store.has(resolvePath("proj/a.md"))).toBe(false);
+  });
+
+  it("leaves the cache alone and reports false when the server cannot", () => {
+    const { deps, fs } = setup();
+    deps.transport.trashSync.mockImplementation(() => { throw new Error("EREMOTE"); });
+    deps.store.set(resolvePath("w.md"), { type: "file" });
+
+    expect(fs.trashSync("w.md")).toBe(false);
+    expect(deps.store.has(resolvePath("w.md"))).toBe(true);
+  });
+
+  it("defers to Obsidian's own .trash while a write under the path is unconfirmed", () => {
+    const { deps, fs } = setup();
+    vi.spyOn(coalescer, "hasUnconfirmedWriteUnder").mockReturnValue(true);
+
+    expect(fs.trashSync("proj")).toBe(false);
+    expect(deps.transport.trashSync).not.toHaveBeenCalled();
+  });
+});

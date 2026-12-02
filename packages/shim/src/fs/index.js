@@ -83,6 +83,7 @@ export const fsShim = {
     contentCache.invalidate(resolvePath(path));
   },
 
+  _trashToBin: fsSync.trashSync,
   _metadataCache: metadataCache,
   _contentCache: contentCache,
   _watcherClient: watcherClient,
