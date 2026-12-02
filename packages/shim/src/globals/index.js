@@ -2,6 +2,7 @@ import { processShim } from "../process.js";
 import { installBuffer } from "./buffer.js";
 import { installFetchShim } from "./fetch.js";
 import { installWindowClose, installWindowOpen } from "./window.js";
+import { installDropFileNames, installFileDropGuard } from "./file-drop.js";
 import {
   installVibrateShim,
   installQueryLocalFontsShim,
@@ -63,4 +64,6 @@ export function installGlobals() {
   installMediaDevicesShim();
   installSubtleShim();
   installContextMenuFix();
+  installDropFileNames();
+  installFileDropGuard();
 }
