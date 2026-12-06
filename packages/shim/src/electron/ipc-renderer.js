@@ -107,9 +107,15 @@ const syncHandlers = {
     const path = typeof fullPath === "string" && fullPath.startsWith(base)
       ? fullPath.slice(base.length)
       : fullPath;
-    return typeof path === "string" && path.replace(/^\/+/, "") !== ""
-      ? fsShim._trashToBin(path)
-      : false;
+    const rel = typeof path === "string" ? path.replace(/^\/+/, "") : "";
+    if (rel === "") return false;
+    if (fsShim._trashToBin(path)) return true;
+    // ★ Vitreus：回收站拒收（还有没写完的内容）时放进库里的 .trash。Obsidian 1.15 不再自己退回 .trash，
+    //   拒收会变成删除失败；trashLocal 排在当前删除之后执行，文件不会丢。
+    const adapter = window.app && window.app.vault && window.app.vault.adapter;
+    if (!adapter || typeof adapter.trashLocal !== "function") return false;
+    adapter.trashLocal(rel).catch((e) => console.error("[shim:ipc] .trash fallback failed:", rel, e));
+    return true;
   },
 
   "file-url": () =>

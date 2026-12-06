@@ -342,6 +342,25 @@ describe("trash channel", () => {
     spy.mockRestore();
   });
 
+  it("puts the file in the vault's .trash when the bin refuses it", async () => {
+    const { fsShim } = await import("../fs/index.js");
+    const spy = vi.spyOn(fsShim, "_trashToBin").mockReturnValue(false);
+    const trashLocal = vi.fn().mockResolvedValue(undefined);
+    window.app = { vault: { adapter: { trashLocal } } };
+
+    expect(ipcRenderer.sendSync("trash", "/sub/日记.md")).toBe(true);
+    expect(trashLocal).toHaveBeenCalledWith("sub/日记.md");
+    spy.mockRestore();
+  });
+
+  it("reports failure when the bin refuses and no .trash is available", async () => {
+    const { fsShim } = await import("../fs/index.js");
+    const spy = vi.spyOn(fsShim, "_trashToBin").mockReturnValue(false);
+
+    expect(ipcRenderer.sendSync("trash", "/sub/日记.md")).toBe(false);
+    spy.mockRestore();
+  });
+
   it("never trashes the vault root", async () => {
     const { fsShim } = await import("../fs/index.js");
     const spy = vi.spyOn(fsShim, "_trashToBin").mockReturnValue(true);
