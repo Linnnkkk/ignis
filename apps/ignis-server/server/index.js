@@ -47,6 +47,8 @@ const app = express();
 const { createServiceVaults, setupServiceVaults, redirectServiceVault } = require("./service-vaults");
 const serviceVaults = createServiceVaults(config);
 
+const localHostGuard = require("./local-host-guard").createLocalHostGuard({ host: config.host, port: config.port });
+app.use(localHostGuard.middleware);
 app.use(bodyLimits());
 app.use(compression());
 
@@ -362,6 +364,7 @@ const server = app.listen(config.port, config.host, async () => {
 const wss = setupWebSocket(server, {
   getVaultPath: config.getVaultPath,
   originAllowlist: settings.get("wsOrigins"),
+  verifyClient: localHostGuard.upgradeAllowed,
 });
 vaultLifecycle.setWss(wss);
 
