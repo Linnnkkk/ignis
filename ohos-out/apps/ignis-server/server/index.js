@@ -34418,7 +34418,7 @@ var require_ws2 = __commonJS({
       }
     }
     function setupWebSocket2(server2, opts = {}) {
-      const { getVaultPath, originAllowlist } = opts;
+      const { getVaultPath, originAllowlist, verifyClient } = opts;
       if (typeof getVaultPath !== "function") {
         throw new Error("setupWebSocket: opts.getVaultPath is required");
       }
@@ -34494,6 +34494,10 @@ var require_ws2 = __commonJS({
         };
       };
       wss2.on("connection", (ws, req) => {
+        if (typeof verifyClient === "function" && !verifyClient(req)) {
+          ws.close(4003, "Origin not allowed");
+          return;
+        }
         if (originSet) {
           const origin = req.headers.origin;
           if (!origin || !originSet.has(origin)) {
@@ -45299,6 +45303,52 @@ var require_service_vaults = __commonJS({
       };
     }
     module2.exports = { createServiceVaults: createServiceVaults2, setupServiceVaults: setupServiceVaults2, redirectServiceVault: redirectServiceVault2 };
+  }
+});
+
+// apps/ignis-server/server/local-host-guard.js
+var require_local_host_guard = __commonJS({
+  "apps/ignis-server/server/local-host-guard.js"(exports2, module2) {
+    "use strict";
+    var LOOPBACK_HOSTNAMES = /* @__PURE__ */ new Set(["127.0.0.1", "localhost", "[::1]"]);
+    var LOOPBACK_BINDS = /* @__PURE__ */ new Set(["127.0.0.1", "::1", "localhost"]);
+    function hostnameOf(host) {
+      if (typeof host !== "string" || host === "")
+        return "";
+      const value = host.trim().toLowerCase();
+      if (value.startsWith("[")) {
+        const end = value.indexOf("]");
+        return end === -1 ? "" : value.slice(0, end + 1);
+      }
+      return value.split(":")[0];
+    }
+    function createLocalHostGuard({ host, port }) {
+      const enabled = LOOPBACK_BINDS.has(String(host)) && Number(port) > 0;
+      const localPort = Number(port);
+      function onLocalListener(req) {
+        return enabled && req.socket && req.socket.localPort === localPort;
+      }
+      function hostAllowed(req) {
+        return !onLocalListener(req) || LOOPBACK_HOSTNAMES.has(hostnameOf(req.headers.host));
+      }
+      function upgradeAllowed(req) {
+        if (!onLocalListener(req))
+          return true;
+        if (!hostAllowed(req))
+          return false;
+        const origin = req.headers.origin;
+        if (origin === void 0)
+          return true;
+        return typeof origin === "string" && origin.toLowerCase() === `http://${String(req.headers.host).trim().toLowerCase()}`;
+      }
+      function middleware(req, res, next) {
+        if (hostAllowed(req))
+          return next();
+        res.status(403).json({ error: "Host not allowed" });
+      }
+      return { middleware, upgradeAllowed, hostAllowed };
+    }
+    module2.exports = { createLocalHostGuard, hostnameOf };
   }
 });
 
@@ -80159,6 +80209,8 @@ var ANSI_RESET = "\x1B[0m";
 var app = express();
 var { createServiceVaults, setupServiceVaults, redirectServiceVault } = require_service_vaults();
 var serviceVaults = createServiceVaults(config);
+var localHostGuard = require_local_host_guard().createLocalHostGuard({ host: config.host, port: config.port });
+app.use(localHostGuard.middleware);
 app.use(bodyLimits());
 app.use(compression());
 app.use(require_digest_auth().createDigestAuth());
@@ -80413,7 +80465,8 @@ var server = app.listen(config.port, config.host, async () => {
 });
 var wss = setupWebSocket(server, {
   getVaultPath: config.getVaultPath,
-  originAllowlist: settings.get("wsOrigins")
+  originAllowlist: settings.get("wsOrigins"),
+  verifyClient: localHostGuard.upgradeAllowed
 });
 vaultLifecycle.setWss(wss);
 var lanShare = require_lan_share().setupLanShare(app, wss, () => publicShare.stop());
