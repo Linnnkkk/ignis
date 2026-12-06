@@ -40,7 +40,8 @@ afterAll(() => {
 });
 
 describe("proxyRequest redirect to another port on the same host", () => {
-  it("keeps Authorization and Cookie, like Electron net.request redirect:follow", async () => {
+  // 同一主机的其他端口可能是别人的服务，凭据不带过去
+  it("drops Authorization and Cookie", async () => {
     const res = await proxyRequest({
       url: `http://127.0.0.1:${redirector.address().port}/`,
       method: "GET",
@@ -55,8 +56,8 @@ describe("proxyRequest redirect to another port on the same host", () => {
     }
 
     expect(JSON.parse(Buffer.concat(chunks).toString())).toEqual({
-      authorization: "Basic abc",
-      cookie: "a=1",
+      authorization: null,
+      cookie: null,
     });
   });
 });

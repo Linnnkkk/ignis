@@ -1,7 +1,6 @@
 const http = require("http");
 const https = require("https");
 const zlib = require("zlib");
-const { isIP } = require("net");
 const {
   addressAllowed,
   ipLiteral,
@@ -70,34 +69,10 @@ function assertHostAllowed(url) {
   }
 }
 
-function hostOf(url) {
-  return url.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
-}
-
-// ★ Vitreus：跳转时凭据（Authorization / Cookie）的去留。
-//   Obsidian 桌面版的 requestUrl 跟随跳转时会带上原请求头，上游 0.9.1 改为跨源一律丢弃；
-//   折中：目标仍是“自家”主机时保留——同一主机名（只换协议或端口，如 NAS 的 http:5005 → https:5006），
-//   或父子域名（api.example.com ↔ example.com）；跳到其他主机、兄弟子域，或从 https 降到 http 时丢弃。
-function keepsCredentials(from, to) {
-  if (from.protocol === "https:" && to.protocol !== "https:") {
-    return false;
-  }
-
-  const a = hostOf(from);
-  const b = hostOf(to);
-
-  if (a === b) {
-    return true;
-  }
-
-  if (isIP(a) || isIP(b)) {
-    return false;
-  }
-
-  const [shorter, longer] = a.length < b.length ? [a, b] : [b, a];
-
-  // 父域至少两段，避免把 "com"、"localhost" 这类单段名当成任何主机的父域
-  return shorter.includes(".") && longer.endsWith("." + shorter);
+// 跳转时凭据（Authorization / Cookie / Cookie2 / Proxy-Authorization）只在同源（协议 + 主机 + 端口都相同）时保留。
+// 与浏览器和上游一致；同一主机的其他端口、子域名都可能是别人的服务，不带过去。
+function sameOrigin(a, b) {
+  return a.protocol === b.protocol && a.host === b.host;
 }
 
 // Let the proxy handle the Content-Length and Transfer-Encoding headers itself.
@@ -263,7 +238,7 @@ async function proxyRequest({
 
     currentHeaders = withoutHeaders(currentHeaders, HOST_HEADER);
 
-    if (!keepsCredentials(current, next)) {
+    if (!sameOrigin(current, next)) {
       currentHeaders = withoutHeaders(currentHeaders, CREDENTIAL_HEADERS);
     }
 
@@ -440,5 +415,5 @@ module.exports = {
   proxyRequest,
   requestOnce,
   stripRequestFramingHeaders,
-  keepsCredentials,
+  sameOrigin,
 };

@@ -264,12 +264,13 @@ describe("a redirected request", () => {
     },
   );
 
-  // ★ Vitreus：同一主机只换端口（如 NAS 的 WebDAV http:5005 → https:5006）仍是自家服务，凭据保留。
-  it("keeps Authorization and Cookie when the redirect stays on the same host", async () => {
+  it("drops credentials when the redirect leaves the origin, even on the same host", async () => {
     const arrived = await arrival(307, "POST", elsewhere);
 
-    expect(arrived.authorization).toBe(SENT_HEADERS.Authorization);
-    expect(arrived.cookie).toBe(SENT_HEADERS.Cookie);
+    expect(arrived.authorization).toBeNull();
+    expect(arrived.cookie).toBeNull();
+    expect(arrived.cookie2).toBeNull();
+    expect(arrived.proxyAuthorization).toBeNull();
     expect(arrived.body).toBe("payload");
   });
 
