@@ -1,4 +1,5 @@
-import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, afterEach, vi } from "vitest";
+import { Readable } from "stream";
 import { createRequire } from "module";
 import path from "path";
 import fs from "fs";
@@ -193,4 +194,62 @@ describe("/vault-files", () => {
       expect(await res.text()).toBe("elsewhere");
     },
   );
+});
+
+// ★ Vitreus：WebDAV 库的文件不在本地，从远端流式读取
+describe("/vault-files on a WebDAV vault", () => {
+  const registry = require("../webdav/registry");
+  let opened;
+
+  function useRemote() {
+    opened = [];
+    vi.spyOn(registry, "backendForVaultId").mockImplementation((id) => id !== VAULT_ID ? null : {
+      openReadStream: async (rel, options) => {
+        opened.push({ rel, options });
+        return {
+          status: options.range ? 206 : 200,
+          headers: { "content-length": "5", etag: '"e1"', "set-cookie": "leak=1" },
+          stream: Readable.from([Buffer.from("remote")]),
+        };
+      },
+    });
+  }
+
+  afterEach(() => vi.restoreAllMocks());
+
+  it("streams the file from the remote with its validators", async () => {
+    useRemote();
+    const res = await fetch(`${base}/${VAULT_ID}/sub/pic.png`, { headers: { range: "bytes=0-4", "if-none-match": '"e0"' } });
+
+    expect(res.status).toBe(206);
+    expect(res.headers.get("etag")).toBe('"e1"');
+    expect(res.headers.get("content-type")).toBe("image/png");
+    expect(res.headers.get("set-cookie")).toBeNull();
+    expect(res.headers.get("content-security-policy")).toBe("sandbox");
+    expect(opened).toEqual([{ rel: "sub/pic.png", options: { range: "bytes=0-4", ifRange: undefined, ifNoneMatch: '"e0"' } }]);
+  });
+
+  it("refuses writes", async () => {
+    useRemote();
+    const res = await fetch(`${base}/${VAULT_ID}/sub/pic.png`, { method: "PUT", body: "x" });
+
+    expect(res.status).toBe(405);
+    expect(opened).toEqual([]);
+  });
+
+  it("refuses the vault root", async () => {
+    useRemote();
+    const res = await fetch(`${base}/${VAULT_ID}/`);
+
+    expect(res.status).toBe(403);
+    expect(opened).toEqual([]);
+  });
+
+  it("refuses a path that leaves the vault before asking the remote", async () => {
+    useRemote();
+    const res = await fetch(`${base}/${VAULT_ID}/..%2f..%2fetc%2fpasswd`);
+
+    expect(res.status).toBe(403);
+    expect(opened).toEqual([]);
+  });
 });

@@ -83,7 +83,6 @@ const syncHandlers = {
   policy: () => (isObsidian113Plus() ? Object.assign({}, FULL_POLICY()) : null),
 
   "plugin-script-root": () => null,
-  trash: () => false,
   "popup-token": () => "ignis",
 
   "adblock-lists": (lists) => {

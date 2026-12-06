@@ -248,6 +248,64 @@ async function readStream(res, { keepBody = true } = {}) {
 const streamProxy = (url, extra = {}) =>
   post("/api/proxy/", { url, stream: true, ...extra });
 
+// ★ Vitreus：app://obsidian.md/ 映射到导入的 Obsidian 资源目录，不能读出目录外的文件
+describe("app:// assets", () => {
+  const config = require("../../config");
+  const ASSETS = fs.mkdtempSync(path.join(os.tmpdir(), "proxy-app-assets-"));
+  const SECRET = path.join(path.dirname(ASSETS), path.basename(ASSETS) + "-secret.txt");
+  let previous;
+
+  beforeAll(() => {
+    fs.mkdirSync(path.join(ASSETS, "i18n"));
+    fs.writeFileSync(path.join(ASSETS, "i18n", "zh.json"), '{"ok":1}');
+    fs.writeFileSync(SECRET, "secret");
+    previous = config.obsidianAssetsPath;
+    config.obsidianAssetsPath = ASSETS;
+  });
+
+  afterAll(() => {
+    config.obsidianAssetsPath = previous;
+    fs.rmSync(ASSETS, { recursive: true, force: true });
+    fs.rmSync(SECRET, { force: true });
+  });
+
+  it("serves a file from the imported Obsidian assets", async () => {
+    const res = await proxy("app://obsidian.md/i18n/zh.json");
+
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe('{"ok":1}');
+  });
+
+  it.each([
+    ["a parent path", "app://obsidian.md/../" + path.basename(SECRET)],
+    ["an encoded parent path", "app://obsidian.md/%2e%2e/" + path.basename(SECRET)],
+    ["an absolute path", "app://obsidian.md/" + encodeURIComponent(SECRET)],
+    ["a sibling with the same prefix", "app://obsidian.md/%2e%2e/" + path.basename(ASSETS) + "-secret.txt"],
+  ])("refuses %s outside the assets", async (_, url) => {
+    const res = await proxy(url);
+
+    expect([403, 404]).toContain(res.status);
+    expect(res.status === 200).toBe(false);
+  });
+
+  it("answers a streaming request in the stream format", async () => {
+    const res = await post("/api/proxy/", { url: "app://obsidian.md/i18n/zh.json", stream: true });
+    const bytes = Buffer.from(await res.arrayBuffer());
+    const length = bytes.readUInt32BE(0);
+    const preamble = JSON.parse(bytes.subarray(4, 4 + length).toString());
+
+    expect(res.status).toBe(200);
+    expect(preamble.status).toBe(200);
+    expect(bytes.subarray(4 + length).toString()).toBe('{"ok":1}');
+  });
+
+  it("refuses a malformed escape", async () => {
+    const res = await proxy("app://obsidian.md/%E0%A4%A");
+
+    expect(res.status).toBe(400);
+  });
+});
+
 describe("proxy guard responses", () => {
   it("rejects a private IP literal with a private-host block body", async () => {
     const res = await proxy("http://10.9.9.9/test");
