@@ -2,7 +2,8 @@ import { vaultService } from "@ignis/services";
 import InsecureContextModal from "./components/layout/InsecureContextModal.svelte";
 
 function showVaultManager() {
-  if (document.querySelector(".vault-manager-overlay")) return;
+  // ★ Vitreus：VaultManager 渲染为 Modal（.modal-overlay）里的 .vault-list；上游的类名并不存在，会叠开多个
+  if (document.querySelector(".modal-overlay .vault-list")) return;
 
   new window.IgnisUI.VaultManager({
     target: document.body,
