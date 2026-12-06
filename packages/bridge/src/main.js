@@ -19,6 +19,7 @@ import { installLoadingGate } from "./loading-gate.js";
 import { registerCommands } from "./commands/index.js";
 import { initInsecureApiNotice } from "./notices/insecure-api-notice.js";
 import { initProxyBlockNotice } from "./notices/proxy-block-notice.js";
+import { initPluginCompatNotice } from "./notices/plugin-compat-notice.js";
 import { initWriteGiveupNotice } from "./notices/write-giveup-notice.js";
 import { initImageRetry } from "./image-retry.js";
 import { initWechatImages } from "./wechat-images.js";
@@ -44,6 +45,7 @@ class IgnisBridgePlugin extends Plugin {
     this._loadingGateUnsub = installLoadingGate();
     this._insecureApiUnsub = initInsecureApiNotice();
     this._proxyBlockUnsub = initProxyBlockNotice(this.app);
+    this._pluginCompatUnsub = initPluginCompatNotice(this.app);
     this._imageRetryUnsub = initImageRetry();
     this._wechatImagesUnsub = initWechatImages();
     this._folderDropUnsub = installFolderDrop(this.app);
@@ -98,6 +100,10 @@ class IgnisBridgePlugin extends Plugin {
 
     if (this._proxyBlockUnsub) {
       this._proxyBlockUnsub();
+    }
+
+    if (this._pluginCompatUnsub) {
+      this._pluginCompatUnsub();
     }
 
     if (this._writeGiveupUnsub) {
