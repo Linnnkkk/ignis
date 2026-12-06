@@ -39,7 +39,7 @@ afterAll(() => {
   redirector.close();
 });
 
-describe("proxyRequest cross-origin redirect", () => {
+describe("proxyRequest redirect to another port on the same host", () => {
   it("keeps Authorization and Cookie, like Electron net.request redirect:follow", async () => {
     const res = await proxyRequest({
       url: `http://127.0.0.1:${redirector.address().port}/`,

@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { initWechatImages, isWechatImageUrl } from "./wechat-images.js";
-import { proxyFetch } from "../../shim/src/util/proxy.js";
+import { proxyFetch } from "../../shim/src/util/proxy/proxy.js";
 
 const source = "https://mmbiz.qpic.cn/a?wx_fmt=png";
 const flush = async () => { for (let n = 0; n < 12; n++) await Promise.resolve(); };

@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { Buffer as PackageBuffer } from "buffer/";
 import { installBuffer } from "./buffer.js";
 
 let Buffer;
@@ -13,7 +14,6 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.unstubAllGlobals();
-  vi.restoreAllMocks();
 });
 
 describe("Buffer.toString", () => {
@@ -51,16 +51,9 @@ describe("Buffer.toString", () => {
     expect(Buffer.from("påsk").toString()).toBe("påsk");
   });
 
-  it("warns once per unknown encoding and falls back to utf-8", () => {
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-
+  it("supports ucs2 like Node instead of falling back to utf-8", () => {
     expect(Buffer.from("påsk", "ucs2").toString("ucs2")).toBe("påsk");
-    expect(Buffer.byteLength("påsk", "ucs2")).toBe(5);
-
-    expect(warn).toHaveBeenCalledTimes(1);
-    expect(warn.mock.calls[0][0]).toBe(
-      '[shim:buffer] unknown encoding "ucs2", treating as utf-8',
-    );
+    expect(Buffer.byteLength("påsk", "ucs2")).toBe(8);
   });
 });
 
@@ -102,9 +95,8 @@ describe("Buffer helpers", () => {
     expect(Buffer.allocUnsafe(2).length).toBe(2);
   });
 
-  it("aliases allocUnsafeSlow to allocUnsafe", () => {
-    expect(Buffer.allocUnsafeSlow).toBe(Buffer.allocUnsafe);
-    expect(Buffer.allocUnsafeSlow(2).toString("hex")).toBe("0000");
+  it("provides allocUnsafeSlow", () => {
+    expect(Buffer.allocUnsafeSlow(2)).toHaveLength(2);
   });
 
   it("distinguishes Buffers and their views from plain Uint8Arrays", () => {
@@ -121,5 +113,12 @@ describe("Buffer helpers", () => {
     expect(Buffer.byteLength("746573", "hex")).toBe(3);
     expect(Buffer.byteLength("påsk", "latin1")).toBe(4);
     expect(Buffer.byteLength("påsk")).toBe(5);
+  });
+});
+
+describe("installBuffer", () => {
+  it("installs the buffer package's Buffer", () => {
+    expect(Buffer).toBe(PackageBuffer);
+    expect(Buffer).not.toBe(globalThis.Buffer);
   });
 });

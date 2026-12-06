@@ -128,6 +128,61 @@ EventEmitter.prototype.getMaxListeners = function () {
 
 EventEmitter.EventEmitter = EventEmitter;
 
+EventEmitter.once = function (emitter, name, { signal } = {}) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(abortError(signal));
+      return;
+    }
+
+    const isEmitter = typeof emitter.on === "function";
+
+    const onEvent = (...args) => {
+      cleanup();
+      resolve(args);
+    };
+
+    const onError = (err) => {
+      cleanup();
+      reject(err);
+    };
+
+    const onAbort = () => {
+      cleanup();
+      reject(abortError(signal));
+    };
+
+    function cleanup() {
+      if (isEmitter) {
+        emitter.removeListener(name, onEvent);
+        emitter.removeListener("error", onError);
+      } else {
+        emitter.removeEventListener(name, onEvent);
+      }
+
+      signal?.removeEventListener("abort", onAbort);
+    }
+
+    if (isEmitter) {
+      emitter.once(name, onEvent);
+      emitter.once("error", onError);
+    } else {
+      emitter.addEventListener(name, onEvent, { once: true });
+    }
+
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+};
+
+function abortError(signal) {
+  const err = new Error("The operation was aborted", { cause: signal.reason });
+
+  err.name = "AbortError";
+  err.code = "ABORT_ERR";
+
+  return err;
+}
+
 export const setMaxListeners = EventEmitter.setMaxListeners;
 
 export default EventEmitter;

@@ -1,4 +1,4 @@
-import { proxyFetch } from "../../shim/src/util/proxy.js";
+import { proxyFetch } from "../../shim/src/util/proxy/proxy.js";
 import { arrayBufferToBase64 } from "../../shim/src/util/base64.js";
 
 const MAX_BYTES = 12 * 1024 * 1024;

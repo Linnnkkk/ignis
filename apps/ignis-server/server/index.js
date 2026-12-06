@@ -3,6 +3,8 @@ const path = require("path");
 const compression = require("compression");
 const config = require("./config");
 const settings = require("./settings");
+const { bodyLimits } = require("./body-limits");
+const { errorHandler } = require("./error-handler");
 const { cacheControlFor } = require("./static/cache-headers");
 const { buildIndexHtml } = require("./static/index-html");
 const { getObsidianTerms } = require("./static/obsidian-terms");
@@ -10,7 +12,6 @@ const {
   setupWebSocket,
   watcher,
   writeCoalescer,
-  resolveVaultPath,
 } = require("@ignis/server-core");
 const {
   BRIDGE_PLUGIN_ID,
@@ -46,18 +47,7 @@ const app = express();
 const { createServiceVaults, setupServiceVaults, redirectServiceVault } = require("./service-vaults");
 const serviceVaults = createServiceVaults(config);
 
-// Reject oversized requests by Content-Length before parsing.
-app.use((req, res, next) => {
-  const declared = Number(req.headers["content-length"]);
-
-  if (Number.isFinite(declared) && declared > settings.get("maxBodyBytes")) {
-    return res.status(413).json({ error: "Request body too large" });
-  }
-
-  next();
-});
-
-app.use(express.json({ limit: settings.MAX_BODY_BACKSTOP }));
+app.use(bodyLimits());
 app.use(compression());
 
 // LAN 共享鉴权：设置了 IGNIS_AUTH_USER/PASS 且请求来自局域网时要求 Digest 认证（digest-auth.js）
@@ -96,6 +86,7 @@ const proxyRoutes = require("./routes/proxy");
 const versionRoutes = require("./routes/version");
 const settingsRoutes = require("./routes/settings");
 const bootstrapRoutes = require("./routes/bootstrap");
+const vaultFilesRoutes = require("./routes/vault-files");
 const bootstrapCache = require("./cache");
 const treeReconcile = require("./cache/reconcile");
 const { createMetadataChannel } = require("./cache/metadata-channel");
@@ -280,80 +271,7 @@ app.get("/i18n/:file", (req, res) => {
   res.type("text/plain").status(200).send("");
 });
 
-// Serve vault files for resource URLs (images, attachments, etc.)
-// Vault ID is the first path segment: /vault-files/<vault-id>/path/to/file
-app.use("/vault-files", (req, res, next) => {
-  // Extract vault ID from the first path segment
-  const parts = req.path.split("/").filter(Boolean);
-
-  if (parts.length === 0) {
-    return res.status(400).json({ error: "Missing vault ID" });
-  }
-
-  const vaultId = decodeURIComponent(parts[0]);
-  const vaultPath = config.getVaultPath(vaultId);
-
-  if (!vaultPath) {
-    return res.status(404).json({ error: "Vault not found" });
-  }
-
-  let resolved = null;
-
-  try {
-    const relPath = parts.slice(1).map(decodeURIComponent).join("/");
-    resolved = relPath ? resolveVaultPath(vaultPath, relPath) : null;
-  } catch {
-    // resolved stays null and gets handled by static handler
-  }
-
-  const buffered = resolved ? writeCoalescer.getPending(resolved) : null;
-
-  // Serve buffered content if exists.
-  if (buffered) {
-    const body = writeCoalescer.pendingBuffer(buffered.data, buffered.encoding);
-
-    const ext = path.extname(resolved);
-
-    if (ext) {
-      res.type(ext);
-    }
-
-    return res.send(body);
-  }
-
-  const remote = require("./webdav/registry").backendForVaultId(vaultId);
-
-  if (remote) {
-    if (!resolved || (req.method !== "GET" && req.method !== "HEAD")) {
-      return res.sendStatus(resolved ? 405 : 403);
-    }
-
-    const relPath = path.relative(vaultPath, resolved).split(path.sep).join("/");
-    remote.openReadStream(relPath, {
-      range: req.headers.range,
-      ifRange: req.headers["if-range"],
-      ifNoneMatch: req.headers["if-none-match"],
-    }).then(({ status, headers, stream }) => {
-      res.status(status);
-      for (const header of ["content-length", "content-range", "accept-ranges", "etag", "last-modified", "cache-control"]) {
-        if (headers[header]) res.setHeader(header, headers[header]);
-      }
-      if (status === 200 || status === 206) res.type(path.extname(resolved) || ".bin");
-      stream.on("error", () => res.destroy());
-      res.on("close", () => stream.destroy());
-      if (req.method === "HEAD") {
-        stream.destroy();
-        return res.end();
-      }
-      stream.pipe(res);
-    }).catch(next);
-    return;
-  }
-
-  // Rewrite req.url to strip the vault ID prefix, then serve statically
-  req.url = "/" + parts.slice(1).join("/");
-  express.static(vaultPath)(req, res, next);
-});
+app.use("/vault-files", vaultFilesRoutes);
 
 app.get(["/", "/index.html"], redirectServiceVault(serviceVaults), (req, res) => {
   res.set("Content-Type", "text/html; charset=utf-8");
@@ -403,6 +321,8 @@ const server = app.listen(config.port, config.host, async () => {
   for (const { distDir } of bundledPluginDirs) {
     app.use(express.static(distDir));
   }
+
+  app.use(errorHandler);
 
   await migratePluginsFromAllVaults(config.vaultRoot, [
     BRIDGE_PLUGIN_ID,

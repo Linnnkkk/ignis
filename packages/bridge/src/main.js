@@ -23,11 +23,13 @@ import { initWriteGiveupNotice } from "./notices/write-giveup-notice.js";
 import { initImageRetry } from "./image-retry.js";
 import { initWechatImages } from "./wechat-images.js";
 import { installReadingLock } from "./reading-lock.js";
+import { installTabTitle } from "./tab-title.js";
 
 class IgnisBridgePlugin extends Plugin {
   async onload() {
     console.log("[ignis-bridge] Plugin loaded");
 
+    this._tabTitleUnsub = installTabTitle(this.app);
     await pluginRegistry.refresh();
     patchSettingsModal(this);
     refreshIgnisSettings();
@@ -74,6 +76,10 @@ class IgnisBridgePlugin extends Plugin {
   }
 
   onunload() {
+    if (this._tabTitleUnsub) {
+      this._tabTitleUnsub();
+    }
+
     if (this._statusBarUnsub) {
       this._statusBarUnsub();
     }

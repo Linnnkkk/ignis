@@ -53,6 +53,11 @@ const FULL_POLICY = () => ({
   source: "",
   diagnostics: [],
 });
+let adblockLists = [
+  "https://easylist.to/easylist/easylist.txt",
+  "https://easylist.to/easylist/easyprivacy.txt",
+];
+let adblockFrequency = 4;
 
 const syncHandlers = {
   vault: () => window.__vaultConfig || { id: "default-vault", path: "/" },
@@ -78,6 +83,24 @@ const syncHandlers = {
   policy: () => (isObsidian113Plus() ? Object.assign({}, FULL_POLICY()) : null),
 
   "plugin-script-root": () => null,
+  trash: () => false,
+  "popup-token": () => "ignis",
+
+  "adblock-lists": (lists) => {
+    if (Array.isArray(lists)) {
+      adblockLists = lists;
+    }
+
+    return adblockLists;
+  },
+
+  "adblock-frequency": (frequency) => {
+    if (typeof frequency === "number") {
+      adblockFrequency = frequency;
+    }
+
+    return adblockFrequency;
+  },
 
   // Obsidian's "move to system trash": the vault adapter passes its full path.
   trash: (fullPath) => {
@@ -121,10 +144,6 @@ const syncHandlers = {
   },
 
   sandbox: () => null,
-
-  // 1.13.x settings surface: ad-blocker lists are absent in the web version.
-  "adblock-lists": () => [],
-  "adblock-frequency": () => 0,
 
   // Sandbox-vault detection: this build never runs inside the sandbox.
   "get-sandbox-vault-path": () => "/",
@@ -203,9 +222,7 @@ async function handleRequestUrl(requestId, request) {
       body: result.body,
     });
   } catch (e) {
-    ipcRenderer._emit(requestId, {
-      error: e.message,
-    });
+    ipcRenderer._emit(requestId, { error: e });
   }
 }
 

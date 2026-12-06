@@ -43,10 +43,6 @@ describe("Obsidian 1.13.x startup channels", () => {
     expect(ipcRenderer.sendSync("is-quitting")).toBe(false);
   });
 
-  it("adblock channels return an empty list and zero frequency", () => {
-    expect(ipcRenderer.sendSync("adblock-lists")).toEqual([]);
-    expect(ipcRenderer.sendSync("adblock-frequency")).toBe(0);
-  });
 });
 
 describe("Obsidian 1.12.x compatibility", () => {
@@ -261,7 +257,31 @@ describe("a requestUrl call through IPC", () => {
       body: "{}",
     });
 
-    expect(proxied[0].headers).toEqual({ "Content-Type": "application/json" });
+    expect(proxied[0].headers).toEqual({
+      "Content-Type": "application/json",
+      "user-agent": expect.any(String),
+    });
+  });
+});
+
+describe("a failed requestUrl call through IPC", () => {
+  it("replies with the proxy's Error and code", async () => {
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    window.__originalFetch = async () => ({
+      ok: false,
+      json: async () => ({
+        error: "Upstream connection failed (ECONNREFUSED)",
+        code: "ECONNREFUSED",
+      }),
+    });
+
+    const reply = await requestUrl({ url: "https://api.example.test/item" });
+
+    expect(reply.error).toBeInstanceOf(Error);
+    expect(reply.error.message).toBe(
+      "Upstream connection failed (ECONNREFUSED)",
+    );
+    expect(reply.error.code).toBe("ECONNREFUSED");
   });
 });
 
@@ -329,5 +349,25 @@ describe("trash channel", () => {
     expect(ipcRenderer.sendSync("trash", "/")).toBe(false);
     expect(spy).not.toHaveBeenCalled();
     spy.mockRestore();
+  });
+});
+
+describe("the adblock channels", () => {
+  it("answer Obsidian's defaults and keep values sent to them", () => {
+    vi.spyOn(console, "log").mockImplementation(() => {});
+
+    expect(ipcRenderer.sendSync("adblock-lists")).toEqual([
+      "https://easylist.to/easylist/easylist.txt",
+      "https://easylist.to/easylist/easyprivacy.txt",
+    ]);
+    expect(ipcRenderer.sendSync("adblock-frequency")).toBe(4);
+
+    ipcRenderer.sendSync("adblock-lists", ["https://lists.example.test/a.txt"]);
+    ipcRenderer.sendSync("adblock-frequency", 12);
+
+    expect(ipcRenderer.sendSync("adblock-lists")).toEqual([
+      "https://lists.example.test/a.txt",
+    ]);
+    expect(ipcRenderer.sendSync("adblock-frequency")).toBe(12);
   });
 });
