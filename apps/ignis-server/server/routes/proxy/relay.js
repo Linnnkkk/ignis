@@ -16,7 +16,12 @@ const MAX_REDIRECTS = 5;
 const MAX_REDIRECT_BODY_BYTES = 64 * 1024;
 const REDIRECT_CODES = new Set([301, 302, 303, 307, 308]);
 const FRAMING_HEADERS = new Set(["content-length", "transfer-encoding"]);
-const CREDENTIAL_HEADERS = new Set(["authorization", "cookie"]);
+const CREDENTIAL_HEADERS = new Set([
+  "authorization",
+  "cookie",
+  "cookie2",
+  "proxy-authorization",
+]);
 const HOST_HEADER = new Set(["host"]);
 const REQUEST_BODY_HEADERS = new Set([
   "content-type",
@@ -43,6 +48,26 @@ function withoutHeaders(headers, names) {
   }
 
   return out;
+}
+
+// ★ Vitreus：白名单模式下，跳转后的每一跳也要在白名单里（上游只查第一跳的 URL）。
+function assertHostAllowed(url) {
+  const settings = require("../../settings");
+
+  if (settings.get("proxyMode") !== "allowlist") {
+    return;
+  }
+
+  const host = url.hostname;
+
+  if (!settings.get("proxyAllowlist").includes(host)) {
+    const e = httpError(
+      403,
+      `Ignis blocked a connection to ${host}: the host is not in the proxy host allowlist (Settings > Ignis > General > Security).`,
+    );
+    e.block = { code: "allowlist", host };
+    throw e;
+  }
 }
 
 function hostOf(url) {
@@ -218,6 +243,8 @@ async function proxyRequest({
     if (literal && !addressAllowed(literal)) {
       throw privateHostError(literal);
     }
+
+    assertHostAllowed(current);
 
     const res = await requestOnce(
       current,

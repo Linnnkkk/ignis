@@ -149,6 +149,12 @@ beforeAll(async () => {
       return;
     }
 
+    if (req.url === "/to-other") {
+      res.writeHead(302, { Location: "http://other.example.com/x" });
+      res.end();
+      return;
+    }
+
     res.writeHead(302, { Location: "http://10.9.9.9/blocked" });
     res.end();
   });
@@ -313,6 +319,18 @@ describe("proxy guard responses", () => {
     expect(res.status).toBe(403);
     expect(body.code).toBe("private-host");
     expect(body.host).toBe("10.9.9.9");
+  });
+
+  // ★ Vitreus：白名单模式下，跳转出白名单的那一跳也要拦下。
+  it("rejects a redirect hop to a host missing from the allowlist", async () => {
+    settings.update({ proxyMode: "allowlist", proxyAllowlist: ["127.0.0.1"] });
+
+    const res = await proxy(`${upstreamBase}/to-other`);
+    const body = await res.json();
+
+    expect(res.status).toBe(403);
+    expect(body.code).toBe("allowlist");
+    expect(body.host).toBe("other.example.com");
   });
 
   it("rejects a missing url without a block code", async () => {

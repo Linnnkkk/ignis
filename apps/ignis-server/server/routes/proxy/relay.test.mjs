@@ -136,6 +136,8 @@ describe("a redirected request", () => {
     "Content-Location": "/draft",
     Authorization: "Bearer tok",
     Cookie: "c=1",
+    Cookie2: "$Version=1",
+    "Proxy-Authorization": "Basic cHJveHk=",
   };
 
   let target;
@@ -166,6 +168,8 @@ describe("a redirected request", () => {
             contentLocation: req.headers["content-location"] ?? null,
             authorization: req.headers["authorization"] ?? null,
             cookie: req.headers["cookie"] ?? null,
+            cookie2: req.headers["cookie2"] ?? null,
+            proxyAuthorization: req.headers["proxy-authorization"] ?? null,
           };
 
           res.writeHead(200, {
@@ -212,6 +216,8 @@ describe("a redirected request", () => {
     contentLocation: "/draft",
     authorization: "Bearer tok",
     cookie: "c=1",
+    cookie2: "$Version=1",
+    proxyAuthorization: "Basic cHJveHk=",
   };
 
   it.each([
@@ -252,6 +258,8 @@ describe("a redirected request", () => {
         contentLocation: null,
         authorization: "Bearer tok",
         cookie: "c=1",
+        cookie2: "$Version=1",
+        proxyAuthorization: "Basic cHJveHk=",
       });
     },
   );
@@ -277,6 +285,8 @@ describe("a redirected request", () => {
 
       expect(arrived.authorization).toBeNull();
       expect(arrived.cookie).toBeNull();
+      expect(arrived.cookie2).toBeNull();
+      expect(arrived.proxyAuthorization).toBeNull();
       expect(arrived.body).toBe("payload");
     } finally {
       dns.lookup = realLookup;
