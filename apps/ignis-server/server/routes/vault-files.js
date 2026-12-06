@@ -24,6 +24,11 @@ function resolveRequestedPath(vaultPath, segments) {
 // Serve vault files for resource URLs (images, attachments, etc.)
 // Vault ID is the first path segment: /vault-files/<vault-id>/path/to/file
 function serveVaultFile(req, res, next) {
+  // ★ Vitreus：库里的文件与 App 同源。HTML/SVG 一旦被当网页打开（iframe、网页查看器），
+  //   沙箱让它成为无来源页面、不执行脚本，碰不到笔记和接口；图片/附件/PDF 不受影响。
+  res.setHeader("Content-Security-Policy", "sandbox");
+  res.setHeader("X-Content-Type-Options", "nosniff");
+
   // Extract vault ID from the first path segment
   const parts = req.path.split("/").filter(Boolean);
 

@@ -84,6 +84,29 @@ describe("/vault-files", () => {
     expect(await res.text()).toBe("inside");
   });
 
+  // ★ Vitreus：库内 HTML/SVG 当网页打开时关进沙箱，不能以 App 的身份运行脚本
+  it("sandboxes every vault file it serves", async () => {
+    const res = await fetch(`${base}/${VAULT_ID}/notes/a.md`);
+
+    expect(res.headers.get("content-security-policy")).toBe("sandbox");
+    expect(res.headers.get("x-content-type-options")).toBe("nosniff");
+  });
+
+  it("sandboxes an HTML file from the vault", async () => {
+    fs.writeFileSync(path.join(VAULT, "page.html"), "<script>parent.app</script>");
+    const res = await fetch(`${base}/${VAULT_ID}/page.html`);
+
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toMatch(/^text\/html/);
+    expect(res.headers.get("content-security-policy")).toBe("sandbox");
+  });
+
+  it("sandboxes refusals too", async () => {
+    const res = await fetch(`${base}/${VAULT_ID}/..%2f..%2fetc%2fpasswd`);
+
+    expect(res.headers.get("content-security-policy")).toBe("sandbox");
+  });
+
   it("serves a file from a vault whose ID is percent-encoded in the URL", async () => {
     const res = await fetch(
       `${base}/${encodeURIComponent(SPACED_VAULT_ID)}/c.md`,
