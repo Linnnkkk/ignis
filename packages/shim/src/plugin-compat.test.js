@@ -1,5 +1,5 @@
-import { describe, it, expect } from "vitest";
-import { applyMobileAppProfile, profileForPath } from "./plugin-compat.js";
+import { describe, it, expect, beforeEach } from "vitest";
+import { applyMobileAppProfile, applyCapacitorFsProfile, createCapacitorFilesystem, profileForPath } from "./plugin-compat.js";
 import { applyReadTransform } from "./fs/transforms.js";
 import { initPluginCompat } from "./plugin-compat.js";
 
@@ -22,11 +22,14 @@ function evaluatePlugin(code) {
 }
 
 describe("plugin compatibility profiles", () => {
+  beforeEach(() => { globalThis.window = globalThis; delete globalThis.__ignis; });
+
   it("matches only listed plugins' main.js", () => {
     expect(profileForPath(".obsidian/plugins/omni-viewer/main.js")).toBe("mobile-app");
     expect(profileForPath(".obsidian/plugins/omni-viewer/styles.css")).toBeUndefined();
     expect(profileForPath(".obsidian/plugins/omni-viewer/data.json")).toBeUndefined();
     expect(profileForPath(".obsidian/plugins/dataview/main.js")).toBeUndefined();
+    expect(profileForPath(".obsidian/plugins/sync-vault-ce/main.js")).toBe("capacitor-fs");
     expect(profileForPath("notes/.obsidian/plugins/omni-viewer-x/main.js")).toBeUndefined();
   });
 
@@ -83,7 +86,7 @@ describe("plugin compatibility profiles", () => {
   });
 
   it("is applied by the fs read transform for strings and bytes", () => {
-    initPluginCompat();
+    initPluginCompat(fakeFs().fs);
     const path = ".obsidian/plugins/omni-viewer/main.js";
     const text = applyReadTransform(path, "module.exports = 1;");
     expect(text.startsWith("/* ignis-compat:mobile-app */")).toBe(true);
@@ -91,4 +94,46 @@ describe("plugin compatibility profiles", () => {
     expect(new TextDecoder().decode(bytes)).toBe(text);
     expect(applyReadTransform(".obsidian/plugins/other/main.js", "x")).toBe("x");
   });
+
+  it("routes Sync Vault's Capacitor writes to the shim fs without defining window.Capacitor", async () => {
+    const { fs, calls } = fakeFs();
+    initPluginCompat(fs);
+    // Same shape as the Sync Vault 2.10.7 mobile writer (MobileFileWriter.write).
+    const pluginSource =
+      'module.exports = async function (bytes) { let t=window.Capacitor;' +
+      'if(t&&t.Plugins&&t.Plugins.Filesystem){await t.Plugins.Filesystem.appendFile({path:"/v/a.png.sync.tmp",data:btoa(String.fromCharCode.apply(null,bytes)),directory:void 0});return "ok"}' +
+      'throw new Error("Capacitor Filesystem not found") };';
+    const text = applyReadTransform(".obsidian/plugins/sync-vault-ce/main.js", pluginSource);
+    expect(text).not.toContain("window.Capacitor");
+    const write = evaluatePlugin(text).exports;
+    await expect(write([0, 255, 137, 80])).resolves.toBe("ok");
+    expect(calls).toEqual([["/v/a.png.sync.tmp", [0, 255, 137, 80]]]);
+    expect(window.Capacitor).toBeUndefined();
+    expect(applyReadTransform(".obsidian/plugins/other/main.js", "window.Capacitor")).toBe("window.Capacitor");
+  });
+
+  it("appends utf8 text as-is and rejects Capacitor directories", async () => {
+    const { fs, calls } = fakeFs();
+    const filesystem = createCapacitorFilesystem(fs);
+    await filesystem.appendFile({ path: "/v/n.md", data: "hi", encoding: "utf8" });
+    expect(calls).toEqual([["/v/n.md", "hi"]]);
+    await expect(filesystem.appendFile({ path: "n.md", data: "", directory: "DOCUMENTS" })).rejects.toThrow(/not supported/);
+  });
+
+  it("rewrites every window.Capacitor reference", () => {
+    expect(applyCapacitorFsProfile("a=window.Capacitor;b=window.Capacitor.Plugins;c=window.CapacitorX"))
+      .toBe("a=window.__ignis.capacitor;b=window.__ignis.capacitor.Plugins;c=window.CapacitorX");
+  });
 });
+
+function fakeFs() {
+  const calls = [];
+  const fs = {
+    promises: {
+      async appendFile(path, data) {
+        calls.push([path, typeof data === "string" ? data : Array.from(data)]);
+      },
+    },
+  };
+  return { fs, calls };
+}

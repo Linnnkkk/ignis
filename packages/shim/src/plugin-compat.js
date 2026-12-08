@@ -5,6 +5,12 @@
 // Use it for plugins that ship a pure-browser mobile code path but, on the desktop path,
 // depend on native programs (ffmpeg, LibreOffice, 7z) or Node APIs the shim does not provide.
 // Obsidian itself and every other plugin keep the real Platform values.
+//
+// "capacitor-fs": the plugin's window.Capacitor is redirected to a stand-in whose
+// Plugins.Filesystem.appendFile writes through the shim fs. Use it for plugins that take a
+// Capacitor-only write path whenever Platform.isDesktop is false or the vault adapter lacks
+// fs.createWriteStream, which is always the case here. window.Capacitor itself stays
+// undefined, so no other plugin mistakes Ignis for the Obsidian mobile app.
 
 import { registerReadTransform } from "./fs/transforms.js";
 
@@ -12,6 +18,9 @@ export const PLUGIN_COMPAT_PROFILES = {
   // Omni Viewer: the desktop viewers spawn ffmpeg/soffice/7z and use fs streams;
   // the mobile viewers read through the vault adapter only.
   "omni-viewer": "mobile-app",
+  // Sync Vault: cloud downloads are written in chunks through Capacitor Filesystem.appendFile
+  // ("Capacitor Filesystem not found" otherwise); uploads only read and already work.
+  "sync-vault-ce": "capacitor-fs",
 };
 
 const PLUGIN_MAIN = /(?:^|\/)\.obsidian\/plugins\/([^/]+)\/main\.js$/;
@@ -51,12 +60,44 @@ export function applyMobileAppProfile(text) {
   return MOBILE_APP_PREFIX + text + MOBILE_APP_SUFFIX;
 }
 
-export function initPluginCompat() {
+const CAPACITOR_GLOBAL = /\bwindow\.Capacitor\b/g;
+
+export function applyCapacitorFsProfile(text) {
+  return text.replace(CAPACITOR_GLOBAL, "window.__ignis.capacitor");
+}
+
+function base64ToBytes(b64) {
+  const binary = atob(b64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return bytes;
+}
+
+// Implements the part of @capacitor/filesystem these plugins call. Paths are absolute
+// (adapter.basePath + "/" + file), exactly what the vault adapter passes to the shim fs.
+export function createCapacitorFilesystem(fs) {
+  return {
+    async appendFile({ path, data, encoding, directory }) {
+      if (directory) throw new Error(`Capacitor directory "${directory}" is not supported`);
+      await fs.promises.appendFile(path, encoding ? data : base64ToBytes(data));
+    },
+  };
+}
+
+const TRANSFORMS = {
+  "mobile-app": applyMobileAppProfile,
+  "capacitor-fs": applyCapacitorFsProfile,
+};
+
+export function initPluginCompat(fs) {
+  window.__ignis = window.__ignis || {};
+  window.__ignis.capacitor = { Plugins: { Filesystem: createCapacitorFilesystem(fs) } };
   registerReadTransform(
-    (path) => profileForPath(path) === "mobile-app",
-    (data) => {
+    (path) => TRANSFORMS[profileForPath(path)] !== undefined,
+    (data, path) => {
+      const transform = TRANSFORMS[profileForPath(path)];
       const text = typeof data === "string" ? data : new TextDecoder().decode(data);
-      const patched = applyMobileAppProfile(text);
+      const patched = transform(text);
       return typeof data === "string" ? patched : new TextEncoder().encode(patched);
     },
   );

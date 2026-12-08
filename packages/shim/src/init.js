@@ -323,7 +323,7 @@ export function initialize() {
     const patched = text.replace("new Int32Array(new SharedArrayBuffer(4))", "new Int32Array(new ArrayBuffer(4))");
     return typeof data === "string" ? patched : new TextEncoder().encode(patched);
   });
-  initPluginCompat();
+  initPluginCompat(fsShim);
   initVitreusHeadless();
   window.__vtRefreshVaultList = () => vaultService.listVaults();
   const list = vaultService.listVaultsSync();
