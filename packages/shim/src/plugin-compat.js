@@ -6,12 +6,13 @@
 // depend on native programs (ffmpeg, LibreOffice, 7z) or Node APIs the shim does not provide.
 // Obsidian itself and every other plugin keep the real Platform values.
 //
-// "capacitor-fs": the plugin's window.Capacitor is redirected to a stand-in whose
-// Plugins.Filesystem.appendFile writes through the shim fs. Use it for plugins that take a
-// Capacitor-only write path whenever Platform.isDesktop is false or the vault adapter lacks
-// fs.createWriteStream, which is always the case here. Obsidian's own window.Capacitor
-// (the web build, without Filesystem) is left alone, so no other plugin mistakes Ignis for
-// the Obsidian mobile app.
+// "capacitor": the plugin's window.Capacitor is redirected to a stand-in that adds the
+// native plugins the Obsidian mobile app has and its desktop build lacks: Filesystem.appendFile
+// (written through the shim fs) and App.getLaunchUrl. Use it for plugins that call these on
+// their mobile path (Platform.isMobile, the phone layout here) or whenever the vault adapter
+// lacks fs.createWriteStream. Everything else falls through to Obsidian's own
+// window.Capacitor (the web build), which is left alone, so no other plugin mistakes Ignis
+// for the Obsidian mobile app.
 
 import { registerReadTransform } from "./fs/transforms.js";
 
@@ -21,7 +22,11 @@ export const PLUGIN_COMPAT_PROFILES = {
   "omni-viewer": "mobile-app",
   // Sync Vault: cloud downloads are written in chunks through Capacitor Filesystem.appendFile
   // ("Capacitor Filesystem not found" otherwise); uploads only read and already work.
-  "sync-vault-ce": "capacitor-fs",
+  "sync-vault-ce": "capacitor",
+  // Homepage: with "Open on startup" on, the mobile path asks Capacitor App.getLaunchUrl()
+  // whether Obsidian was opened by a URL ("Cannot read properties of undefined (reading
+  // 'getLaunchUrl')" otherwise).
+  homepage: "capacitor",
 };
 
 const PLUGIN_MAIN = /(?:^|\/)\.obsidian\/plugins\/([^/]+)\/main\.js$/;
@@ -63,7 +68,7 @@ export function applyMobileAppProfile(text) {
 
 const CAPACITOR_GLOBAL = /\bwindow\.Capacitor\b/g;
 
-export function applyCapacitorFsProfile(text) {
+export function applyCapacitorProfile(text) {
   return text.replace(CAPACITOR_GLOBAL, "window.__ignis.capacitor");
 }
 
@@ -85,14 +90,42 @@ export function createCapacitorFilesystem(fs) {
   };
 }
 
+// @capacitor/app: deep links reach Obsidian only after it has loaded, never as a launch URL,
+// so the app was never "launched with a URL" (Capacitor resolves undefined in that case).
+export const capacitorApp = {
+  async getLaunchUrl() {
+    return undefined;
+  },
+};
+
+// Layered over Obsidian's own Capacitor so getPlatform(), CapacitorHttp and the rest keep
+// working. Built on first use because Obsidian defines window.Capacitor after the shim loads.
+export function createCapacitorStandIn(fs, base) {
+  const plugins = Object.create(base?.Plugins ?? null);
+  plugins.Filesystem = createCapacitorFilesystem(fs);
+  plugins.App = capacitorApp;
+  const standIn = Object.create(base ?? null);
+  standIn.Plugins = plugins;
+  return standIn;
+}
+
 const TRANSFORMS = {
   "mobile-app": applyMobileAppProfile,
-  "capacitor-fs": applyCapacitorFsProfile,
+  capacitor: applyCapacitorProfile,
 };
 
 export function initPluginCompat(fs) {
   window.__ignis = window.__ignis || {};
-  window.__ignis.capacitor = { Plugins: { Filesystem: createCapacitorFilesystem(fs) } };
+  let cached = null;
+  Object.defineProperty(window.__ignis, "capacitor", {
+    configurable: true,
+    enumerable: true,
+    get() {
+      const base = window.Capacitor;
+      if (!cached || cached.base !== base) cached = { base, standIn: createCapacitorStandIn(fs, base) };
+      return cached.standIn;
+    },
+  });
   registerReadTransform(
     (path) => TRANSFORMS[profileForPath(path)] !== undefined,
     (data, path) => {

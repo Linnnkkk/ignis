@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach } from "vitest";
-import { applyMobileAppProfile, applyCapacitorFsProfile, createCapacitorFilesystem, profileForPath } from "./plugin-compat.js";
+import { applyMobileAppProfile, applyCapacitorProfile, createCapacitorFilesystem, profileForPath } from "./plugin-compat.js";
 import { applyReadTransform } from "./fs/transforms.js";
 import { initPluginCompat } from "./plugin-compat.js";
 
@@ -29,7 +29,8 @@ describe("plugin compatibility profiles", () => {
     expect(profileForPath(".obsidian/plugins/omni-viewer/styles.css")).toBeUndefined();
     expect(profileForPath(".obsidian/plugins/omni-viewer/data.json")).toBeUndefined();
     expect(profileForPath(".obsidian/plugins/dataview/main.js")).toBeUndefined();
-    expect(profileForPath(".obsidian/plugins/sync-vault-ce/main.js")).toBe("capacitor-fs");
+    expect(profileForPath(".obsidian/plugins/sync-vault-ce/main.js")).toBe("capacitor");
+    expect(profileForPath(".obsidian/plugins/homepage/main.js")).toBe("capacitor");
     expect(profileForPath("notes/.obsidian/plugins/omni-viewer-x/main.js")).toBeUndefined();
   });
 
@@ -126,10 +127,27 @@ describe("plugin compatibility profiles", () => {
   });
 
   it("rewrites every window.Capacitor reference", () => {
-    expect(applyCapacitorFsProfile("a=window.Capacitor;b=window.Capacitor.Plugins;c=window.CapacitorX"))
+    expect(applyCapacitorProfile("a=window.Capacitor;b=window.Capacitor.Plugins;c=window.CapacitorX"))
       .toBe("a=window.__ignis.capacitor;b=window.__ignis.capacitor.Plugins;c=window.CapacitorX");
   });
+
+  it("answers Homepage's launch-URL check and passes the rest through to Obsidian's Capacitor", async () => {
+    const { fs } = fakeFs();
+    initPluginCompat(fs);
+    // Obsidian defines its own web Capacitor after the shim has loaded.
+    globalThis.Capacitor = { getPlatform: () => "web", Plugins: { CapacitorHttp: { id: "http" } } };
+    // Same shape as Homepage 4.6.0 hasUrlParams() on the mobile path.
+    const pluginSource =
+      'module.exports = async function () { let o=await window.Capacitor.Plugins.App.getLaunchUrl();if(!o)return!1;return o.url };';
+    const text = applyReadTransform(".obsidian/plugins/homepage/main.js", pluginSource);
+    await expect(evaluatePlugin(text).exports()).resolves.toBe(false);
+    expect(window.__ignis.capacitor.getPlatform()).toBe("web");
+    expect(window.__ignis.capacitor.Plugins.CapacitorHttp.id).toBe("http");
+    expect(globalThis.Capacitor.Plugins.App).toBeUndefined();
+    delete globalThis.Capacitor;
+  });
 });
+
 
 function fakeFs() {
   const calls = [];
