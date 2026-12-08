@@ -3,7 +3,7 @@
   "version": "0.9.1",
   "vitreusFork": {
     "name": "mod",
-    "revision": 21
+    "revision": 22
   },
   "private": true,
   "description": "Monorepo for Ignis: a browser-based Obsidian client. Self-hosted server in apps/ignis-server; shim, UI, and shared libraries in packages/.",
