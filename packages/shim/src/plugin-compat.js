@@ -9,8 +9,9 @@
 // "capacitor-fs": the plugin's window.Capacitor is redirected to a stand-in whose
 // Plugins.Filesystem.appendFile writes through the shim fs. Use it for plugins that take a
 // Capacitor-only write path whenever Platform.isDesktop is false or the vault adapter lacks
-// fs.createWriteStream, which is always the case here. window.Capacitor itself stays
-// undefined, so no other plugin mistakes Ignis for the Obsidian mobile app.
+// fs.createWriteStream, which is always the case here. Obsidian's own window.Capacitor
+// (the web build, without Filesystem) is left alone, so no other plugin mistakes Ignis for
+// the Obsidian mobile app.
 
 import { registerReadTransform } from "./fs/transforms.js";
 

@@ -95,8 +95,11 @@ describe("plugin compatibility profiles", () => {
     expect(applyReadTransform(".obsidian/plugins/other/main.js", "x")).toBe("x");
   });
 
-  it("routes Sync Vault's Capacitor writes to the shim fs without defining window.Capacitor", async () => {
+  it("routes Sync Vault's Capacitor writes to the shim fs and leaves Obsidian's Capacitor alone", async () => {
     const { fs, calls } = fakeFs();
+    // Obsidian's desktop build ships Capacitor's web runtime, which has no Filesystem plugin.
+    const obsidianCapacitor = { Plugins: { CapacitorHttp: {} } };
+    globalThis.Capacitor = obsidianCapacitor;
     initPluginCompat(fs);
     // Same shape as the Sync Vault 2.10.7 mobile writer (MobileFileWriter.write).
     const pluginSource =
@@ -108,7 +111,9 @@ describe("plugin compatibility profiles", () => {
     const write = evaluatePlugin(text).exports;
     await expect(write([0, 255, 137, 80])).resolves.toBe("ok");
     expect(calls).toEqual([["/v/a.png.sync.tmp", [0, 255, 137, 80]]]);
-    expect(window.Capacitor).toBeUndefined();
+    expect(window.Capacitor).toBe(obsidianCapacitor);
+    expect(obsidianCapacitor.Plugins.Filesystem).toBeUndefined();
+    delete globalThis.Capacitor;
     expect(applyReadTransform(".obsidian/plugins/other/main.js", "window.Capacitor")).toBe("window.Capacitor");
   });
 
