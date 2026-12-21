@@ -172,14 +172,17 @@ function readBody(res, maxBytes) {
 
 async function relayOnce({ url, method, headers, body }) {
   const upstream = await proxyRequest({ url, method, headers, body });
+  const isHead = String(method).toUpperCase() === "HEAD";
   const declaredLength = Number(upstream.headers["content-length"]);
 
-  if (Number.isFinite(declaredLength) && declaredLength > MAX_RESPONSE_BYTES) {
+  if (!isHead && Number.isFinite(declaredLength) && declaredLength > MAX_RESPONSE_BYTES) {
     upstream.destroy();
     return { tooLarge: true };
   }
 
-  const respBody = await readBody(upstream, MAX_RESPONSE_BYTES);
+  // HEAD describes the object. There is no payload to size-limit or decompress.
+  if (isHead) upstream.resume();
+  const respBody = isHead ? Buffer.alloc(0) : await readBody(upstream, MAX_RESPONSE_BYTES);
 
   // Strip hop-by-hop and encoding headers; the body is already decompressed.
   const skipHeaders = new Set([
@@ -189,6 +192,11 @@ async function relayOnce({ url, method, headers, body }) {
     "connection",
   ]);
   const respHeaders = {};
+  const length = upstream.headers["content-length"];
+  if (isHead && upstream.statusCode === 200 && typeof length === "string" &&
+      /^\d+$/.test(length) && Number.isSafeInteger(declaredLength)) {
+    respHeaders["content-length"] = length;
+  }
 
   for (const [key, val] of Object.entries(upstream.headers)) {
     if (!skipHeaders.has(key.toLowerCase())) {
