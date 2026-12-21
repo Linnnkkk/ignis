@@ -72586,6 +72586,7 @@ var require_vault = __commonJS({
     var WINDOWS_RESERVED = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i;
     var REFRESH_COOLDOWN_MS = 10 * 1e3;
     var lastRefreshAt = /* @__PURE__ */ new Map();
+    var RESERVED_NAME_ERROR = `\u300C${config2.TRASH_BIN_NAME}\u300D\u662F\u56DE\u6536\u7AD9\u4E13\u7528\u7684\u540D\u5B57\uFF0C\u8BF7\u6362\u4E00\u4E2A\u5E93\u540D`;
     function isValidVaultName(name) {
       if (typeof name !== "string" || name.length === 0 || name.length > 255) {
         return false;
@@ -72679,6 +72680,9 @@ var require_vault = __commonJS({
       if (!isValidVaultName(name)) {
         return res.status(400).json({ error: "Invalid vault name" });
       }
+      if (name === config2.TRASH_BIN_NAME) {
+        return res.status(400).json({ error: RESERVED_NAME_ERROR });
+      }
       const vaultPath = path2.join(config2.vaultRoot, name);
       try {
         await fs2.promises.mkdir(vaultPath, { recursive: false });
@@ -72700,6 +72704,9 @@ var require_vault = __commonJS({
       const newName = req.body?.name;
       if (!isValidVaultName(newName)) {
         return res.status(400).json({ error: "Invalid vault name" });
+      }
+      if (newName === config2.TRASH_BIN_NAME) {
+        return res.status(400).json({ error: RESERVED_NAME_ERROR });
       }
       const vaultPath = config2.getVaultPath(vaultId);
       if (!vaultPath) {
