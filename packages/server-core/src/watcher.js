@@ -1,3 +1,4 @@
+const { localTimes } = require("./local-times");
 const chokidar = require("chokidar");
 const path = require("path");
 const ignore = require("ignore");
@@ -146,10 +147,11 @@ function startWatching(vaultId, vaultPath) {
     const event = { type, path: rel };
 
     if (stat) {
+      const mtime = localTimes.visible(fullPath, stat);
       event.stat = {
         size: stat.size,
-        mtime: stat.mtimeMs,
-        ctime: creationTime(stat),
+        mtime,
+        ctime: creationTime(stat, mtime),
       };
     }
 

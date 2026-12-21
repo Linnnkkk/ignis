@@ -212,6 +212,33 @@ describe("sync fs mutations", () => {
     expect(deps.transport.copyFile).toHaveBeenCalled();
   });
 
+  it("refreshes optimistic mtime after a failed utimes", async () => {
+    const deps = makeDeps();
+    const fs = createFsSync(deps.metadataCache, deps.contentCache, deps.transport);
+    const key = resolvePath("failed.md");
+    deps.store.set(key, { type: "file", mtime: 10 });
+    deps.transport.utimes.mockRejectedValueOnce(new Error("failed"));
+    deps.transport.stat = vi.fn(async () => ({ type: "file", size: 5, mtime: 20, ctime: 10 }));
+    fs.utimesSync("failed.md", 111, 222);
+    await vi.waitFor(() => expect(deps.store.get(key).mtime).toBe(20));
+  });
+
+  it("does not overwrite a newer edit when a failed touch refresh arrives", async () => {
+    const deps = makeDeps();
+    const fs = createFsSync(deps.metadataCache, deps.contentCache, deps.transport);
+    const key = resolvePath("late.md");
+    deps.store.set(key, { type: "file", mtime: 10 });
+    deps.transport.utimes.mockRejectedValueOnce(new Error("failed"));
+    let finish;
+    deps.transport.stat = vi.fn(() => new Promise((resolve) => { finish = resolve; }));
+    fs.utimesSync("late.md", 111, 222);
+    await vi.waitFor(() => expect(finish).toBeTypeOf("function"));
+    deps.store.set(key, { type: "file", mtime: 333000 });
+    finish({ type: "file", size: 5, mtime: 20, ctime: 10 });
+    await Promise.resolve();
+    expect(deps.store.get(key).mtime).toBe(333000);
+  });
+
   it("utimesSync sets mtime and fires the transport", async () => {
     const deps = makeDeps();
     const fs = createFsSync(

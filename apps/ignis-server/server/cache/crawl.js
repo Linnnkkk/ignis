@@ -76,7 +76,7 @@ async function walkTree(rootPath) {
               ctime: s ? creationTime(s) : Date.now(),
             };
           } else {
-            tree[relPath] = fileNode(await fsp.stat(full));
+            tree[relPath] = fileNode(await fsp.stat(full), full);
           }
         } catch {
           tree[relPath] = { type: "file" };

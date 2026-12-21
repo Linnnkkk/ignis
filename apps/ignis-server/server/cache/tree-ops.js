@@ -1,18 +1,19 @@
 const fs = require("../webdav/vault-fs");
 const fsp = fs.promises;
-const { fromVaultRel, creationTime } = require("@ignis/server-core");
+const { fromVaultRel, creationTime, localTimes } = require("@ignis/server-core");
 
-function fileNode(s) {
+function fileNode(s, absPath) {
+  const mtime = localTimes.visible(absPath, s);
   return {
     type: "file",
     size: s.size,
-    mtime: s.mtimeMs,
-    ctime: creationTime(s), // Obsidian ctime is creation time, not POSIX inode ctime.
+    mtime,
+    ctime: creationTime(s, mtime), // Obsidian ctime is creation time, not POSIX inode ctime.
   };
 }
 
 async function statFileNode(absPath) {
-  return fileNode(await fsp.stat(absPath));
+  return fileNode(await fsp.stat(absPath), absPath);
 }
 
 async function statDirMtime(absPath) {
@@ -137,15 +138,21 @@ async function movePath(vaultPath, entry, from, to) {
     }
 
     const added = await addMissingParentDirs(vaultPath, entry, to);
-    const stored = setNode(tree, to, fileNode(s));
+    const stored = setNode(tree, to, fileNode(s, fromVaultRel(vaultPath, to)));
 
     return added || stored;
   }
 
   sweepPrefix(entry, to);
 
+  // Watcher moves may bypass the rename route. Read the destination's
+  // actual visible time even when no record could be transferred.
+  const refresh = localTimes.enabled() && !entry.response.vault?.remote;
   for (const key of moved) {
-    tree[to + key.slice(from.length)] = tree[key];
+    const dest = to + key.slice(from.length);
+    tree[dest] = refresh && tree[key].type === "file"
+      ? await statFileNode(fromVaultRel(vaultPath, dest))
+      : tree[key];
     delete tree[key];
   }
 

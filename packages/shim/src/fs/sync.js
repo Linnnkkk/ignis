@@ -221,7 +221,7 @@ export function createFsSync(metadataCache, contentCache, transport) {
           type: "file",
           size: result.size || size,
           mtime: result.mtime,
-          ctime: written.ctime,
+          ctime: result.ctime ?? written.ctime,
         });
       };
 

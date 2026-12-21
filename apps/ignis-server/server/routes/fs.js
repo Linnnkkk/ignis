@@ -6,6 +6,7 @@ const path = require("path");
 const archiver = require("archiver");
 const config = require("../config");
 const {
+  localTimes,
   writeCoalescer,
   watcher,
   encodeContentDispositionFilename,
@@ -227,12 +228,13 @@ router.get("/stat", async (req, res) => {
     }
 
     const stat = await fs.promises.stat(resolved);
+    const mtime = localTimes.visible(resolved, stat);
 
     res.json({
       type: stat.isDirectory() ? "directory" : "file",
       size: stat.size,
-      mtime: stat.mtimeMs,
-      ctime: creationTime(stat),
+      mtime,
+      ctime: creationTime(stat, mtime),
     });
   } catch (e) {
     res.status(e.code === "ENOENT" ? 404 : 500).json(sanitizeError(e));
@@ -376,7 +378,11 @@ router.post("/writeFileChunk", async (req, res) => {
       clearTimeout(upload.timer);
       const stat = await fs.promises.stat(resolved);
       applyToTree(req, { type: "modified", path: toRelative(req._vaultRoot, resolved) });
-      return res.json({ ok: true, mtime: stat.mtimeMs, size: stat.size });
+      const reply = { ok: true, mtime: stat.mtimeMs, size: stat.size };
+      if (!backendForPath(resolved) && localTimes.tracked(resolved)) {
+        reply.ctime = creationTime(stat);
+      }
+      return res.json(reply);
     }
     return res.status(400).json({ error: "Invalid upload action" });
   } catch (e) {
@@ -426,12 +432,19 @@ router.post("/writeFile", async (req, res) => {
         data = Buffer.from(req.body.content, "base64");
       }
 
-      return writeCoalesced(resolved, data, encoding);
+      const written = await writeCoalesced(resolved, data, encoding);
+      // The cached creation time may have been clamped to the previous
+      // historical mtime. Recover disk birth time before the next touch.
+      if (!backendForPath(resolved) && localTimes.tracked(resolved)) {
+        const stat = await fs.promises.stat(resolved).catch(() => null);
+        if (stat) return { ...written, ctime: creationTime(stat, written.mtime) };
+      }
+      return written;
     });
     const rel = toRelative(req._vaultRoot, resolved);
     const buffered = getPending(resolved) !== null;
 
-    res.json({ ok: true, mtime: result.mtime, size: result.size });
+    res.json({ ok: true, mtime: result.mtime, size: result.size, ctime: result.ctime });
 
     applyToTree(
       req,
@@ -517,8 +530,11 @@ router.post("/rename", async (req, res) => {
   try {
     await flushPendingSubtree(oldResolved);
     // Drop the destination's buffer so a stale write cannot land on the renamed file.
+    const commit = () => fs.promises.rename(oldResolved, newResolved);
     await supersedePending(newResolved, () =>
-      fs.promises.rename(oldResolved, newResolved),
+      backendForPath(oldResolved) || backendForPath(newResolved)
+        ? commit()
+        : localTimes.relocate(oldResolved, newResolved, commit),
     );
 
     res.json({ ok: true });
@@ -589,6 +605,8 @@ router.delete("/unlink", async (req, res) => {
       supersedePending(resolved, () =>
         fs.promises.unlink(resolved).catch((e) => {
           if (e.code !== "ENOENT") throw e;
+        }).then(() => {
+          if (!backendForPath(resolved)) return localTimes.forget(resolved);
         }),
       ),
     );
@@ -649,7 +667,7 @@ router.post("/trash", async (req, res) => {
     await flushPendingSubtree(resolved);
     await supersedePendingSubtree(resolved, async () => {
       await realFs.promises.mkdir(path.dirname(target), { recursive: true });
-      await realFs.promises.rename(resolved, target);
+      await localTimes.relocate(resolved, null, () => realFs.promises.rename(resolved, target));
     });
 
     res.json({ ok: true });
@@ -725,7 +743,10 @@ router.delete("/rm", async (req, res) => {
 
   try {
     const recursive = req.query.recursive === "true";
-    const remove = () => fs.promises.rm(resolved, { recursive });
+    const commit = () => fs.promises.rm(resolved, { recursive });
+    const remove = () => backendForPath(resolved)
+      ? commit()
+      : localTimes.relocate(resolved, null, commit);
 
     if (recursive) {
       await supersedePendingSubtree(resolved, remove);
@@ -798,14 +819,10 @@ router.post("/utimes", async (req, res) => {
       return;
     }
 
-    await flushPending(resolved);
-    await fs.promises.utimes(
-      resolved,
-      req.body.atime / 1000,
-      req.body.mtime / 1000,
-    );
-
-    const stat = await fs.promises.stat(resolved);
+    const { stat, mtime } = await queuePathMutation(resolved, "utimes", async () => {
+      await flushPending(resolved);
+      return localTimes.set(resolved, req.body.atime, req.body.mtime);
+    });
 
     if (stat.isDirectory()) {
       res.json({ type: "directory" });
@@ -814,8 +831,8 @@ router.post("/utimes", async (req, res) => {
 
     const times = {
       size: stat.size,
-      mtime: stat.mtimeMs,
-      ctime: creationTime(stat),
+      mtime,
+      ctime: creationTime(stat, mtime),
     };
 
     res.json({ type: "file", ...times });

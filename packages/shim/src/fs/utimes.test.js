@@ -98,6 +98,29 @@ describe("utimes times", () => {
     expect(d.transport.utimes).not.toHaveBeenCalled();
   });
 
+  it("publishes consistent creation time before the server replies", async () => {
+    const d = makeDeps(["a.md"]);
+    d.metadataCache.set("a.md", { type: "file", size: 3, mtime: 5000, ctime: 5000 });
+    const done = d.commit("a.md", 2, 2);
+    expect(d.metadataCache.get("a.md")).toMatchObject({ ctime: 2000, mtime: 2000 });
+    await done;
+    expect(d.metadataCache.get("a.md").ctime).toBe(1);
+  });
+
+  it("ignores a late success after a replacement with the same mtime", async () => {
+    const d = makeDeps(["a.md"]);
+    const gate = deferred();
+    d.transport.utimes.mockReturnValueOnce(gate.promise);
+    const done = d.commit("a.md", 2, 2);
+    await settle();
+    const replacement = { type: "file", size: 8, mtime: 2000, ctime: 800 };
+    d.metadataCache.set("a.md", replacement);
+    gate.resolve({ type: "file", size: 1, mtime: 2000, ctime: 10 });
+    await done;
+    expect(d.metadataCache.get("a.md").size).toBe(8);
+    expect(d.metadataCache.get("a.md").ctime).toBe(800);
+  });
+
   it("takes seconds, numeric strings, and Dates", async () => {
     const d = makeDeps(["n.md", "s.md", "d.md"]);
 
@@ -328,6 +351,16 @@ describe("utimes variants", () => {
     await handle.utimes(5, 6);
 
     expect(d.transport.utimes).toHaveBeenCalledWith("handle.md", 5000, 6000);
+  });
+
+  it("uses the birth time returned by a rewrite before the next touch", async () => {
+    const d = makeDeps(["rewrite.md"]);
+    const fs = createFsPromises(d.metadataCache, new ContentCache(), d.transport);
+    d.transport.writeFile.mockResolvedValueOnce({ mtime: 6000, size: 1, ctime: 3000 });
+    await fs.writeFile("rewrite.md", "x");
+    const done = d.commit("rewrite.md", 5, 5);
+    expect(d.metadataCache.get("rewrite.md")).toMatchObject({ ctime: 3000, mtime: 5000 });
+    await done;
   });
 
   it("treats lutimes as utimes", async () => {

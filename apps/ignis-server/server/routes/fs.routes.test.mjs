@@ -724,6 +724,43 @@ describe("utimes route", () => {
     expect((await res.json()).code).toBe("ENOENT");
   });
 
+  it("reports the same EPERM fallback in utimes, stat and a cold tree", async () => {
+    const { localTimes } = require("@ignis/server-core");
+    const { createLocalTimes } = require("../../../../packages/server-core/src/local-times");
+    const dir = path.join(VAULT_ROOT, ".private");
+    const io = Object.create(fs.promises);
+    io.utimes = async () => { throw Object.assign(new Error(), { code: "EPERM" }); };
+    const times = createLocalTimes(dir, io);
+    for (const name of Object.keys(times)) {
+      vi.spyOn(localTimes, name).mockImplementation(times[name]);
+    }
+
+    await writeFile("shared.md", "hello");
+    const response = await utimes("shared.md", TOUCHED_MS);
+    expect((await response.json()).mtime).toBe(TOUCHED_MS);
+    expect(fs.statSync(abs("shared.md")).mtimeMs).not.toBe(TOUCHED_MS);
+
+    bootstrapCache.invalidateAll();
+    const stat = await fetch(u("stat?" + q("shared.md")));
+    const tree = await fetch(u("tree?vault=" + VAULT_ID));
+    expect((await stat.json()).mtime).toBe(TOUCHED_MS);
+    const original = (await tree.json())["shared.md"];
+    expect(original.mtime).toBe(TOUCHED_MS);
+    expect(original.ctime).toBeLessThanOrEqual(original.mtime);
+
+    expect((await rename("shared.md", "moved.md")).ok).toBe(true);
+    const readTree = async () => (await (await fetch(u("tree?vault=" + VAULT_ID))).json());
+    expect((await readTree())["moved.md"]).toMatchObject(original);
+    bootstrapCache.invalidateAll();
+    expect((await readTree())["moved.md"]).toMatchObject(original);
+    const moved = await fetch(u("stat?" + q("moved.md")));
+    expect(await moved.json()).toMatchObject(original);
+
+    const rewritten = await (await writeFile("moved.md", "updated")).json();
+    expect(rewritten.ctime).toBeGreaterThan(TOUCHED_MS);
+    expect(rewritten.ctime).toBeLessThanOrEqual(rewritten.mtime);
+  });
+
   it("returns the times the touch left on disk", async () => {
     await writeFile("touched.md", "hello");
 

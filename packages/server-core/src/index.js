@@ -11,6 +11,7 @@ const { sanitizeError } = require("./errors");
 const { creationTime } = require("./file-times");
 
 module.exports = {
+  localTimes: require("./local-times").localTimes,
   writeCoalescer,
   watcher,
   setupWebSocket,
