@@ -297,3 +297,26 @@ describe("runtime WebDAV disable", () => {
     expect(await (await disable()).json()).toEqual({ ok: true, disabled: ["remote-a", "remote-b"], localVault: "" });
   });
 });
+
+describe("the Vitreus bin's folder name", () => {
+  const create = (name) =>
+    fetch(`${base}/api/vault/create`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name }),
+    });
+
+  it("cannot be taken by a new vault", async () => {
+    const res = await create(config.TRASH_BIN_NAME);
+    expect(res.status).toBe(400);
+    expect((await res.json()).error).toContain(config.TRASH_BIN_NAME);
+    expect(fs.existsSync(path.join(VAULT_ROOT, config.TRASH_BIN_NAME))).toBe(false);
+  });
+
+  it("cannot be taken by a renamed vault", async () => {
+    const res = await rename(VAULT_ID, config.TRASH_BIN_NAME);
+    expect(res.status).toBe(400);
+    expect(fs.existsSync(path.join(VAULT_ROOT, VAULT_ID))).toBe(true);
+    expect(fs.existsSync(path.join(VAULT_ROOT, config.TRASH_BIN_NAME))).toBe(false);
+  });
+});

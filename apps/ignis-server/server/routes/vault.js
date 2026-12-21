@@ -20,6 +20,10 @@ const REFRESH_COOLDOWN_MS = 10 * 1000;
 // vaultId -> time of the last manual refresh
 const lastRefreshAt = new Map();
 
+// ★ Vitreus: the bin lives next to the vaults and is hidden from the vault list,
+// so a vault with its name would vanish and share a folder with deleted notes.
+const RESERVED_NAME_ERROR = `「${config.TRASH_BIN_NAME}」是回收站专用的名字，请换一个库名`;
+
 function isValidVaultName(name) {
   if (typeof name !== "string" || name.length === 0 || name.length > 255) {
     return false;
@@ -146,6 +150,10 @@ router.post("/create", async (req, res) => {
     return res.status(400).json({ error: "Invalid vault name" });
   }
 
+  if (name === config.TRASH_BIN_NAME) {
+    return res.status(400).json({ error: RESERVED_NAME_ERROR });
+  }
+
   const vaultPath = path.join(config.vaultRoot, name);
 
   try {
@@ -174,6 +182,10 @@ router.post("/rename", async (req, res) => {
 
   if (!isValidVaultName(newName)) {
     return res.status(400).json({ error: "Invalid vault name" });
+  }
+
+  if (newName === config.TRASH_BIN_NAME) {
+    return res.status(400).json({ error: RESERVED_NAME_ERROR });
   }
 
   const vaultPath = config.getVaultPath(vaultId);
