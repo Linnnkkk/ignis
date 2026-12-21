@@ -65,19 +65,34 @@ export function createUtimes(metadataCache, transport) {
       throw e;
     }
 
-    if (meta) {
-      meta.mtime = mtimeMs;
-      metadataCache.set(resolved, meta);
+    // Obsidian reads stat before the asynchronous reply. Publish both
+    // timestamps together, using the server's creation-time rule.
+    const pending = meta && { ...meta, mtime: mtimeMs };
+    if (pending) {
+      if (pending.type === "file") {
+        pending.ctime = meta.ctime > 0 ? Math.min(meta.ctime, mtimeMs) : mtimeMs;
+      }
+      metadataCache.set(resolved, pending);
     }
+
+    // A newer write can even have the same mtime. Compare by identity.
+    const current = () => pending && metadataCache.get(resolved) === pending;
+    const apply = (reply) => {
+      if (current()) adoptReply(resolved, reply);
+    };
 
     const send = () => {
       markSentOp(resolved);
 
       return transport
         .utimes(resolved, atimeMs, mtimeMs)
-        .then((reply) => adoptReply(resolved, reply))
+        .then(apply)
         .catch((e) => {
-          console.error("[shim:fs] utimes failed:", resolved, e);
+          console.error("[shim:fs] utimes failed:", e.code || e.name);
+          // Roll back optimistic metadata unless a newer operation won the race.
+          if (!current() || typeof transport.stat !== "function") return;
+          return transport.stat(resolved).then(apply)
+            .catch(() => console.warn("[shim:fs] stat refresh failed"));
         });
     };
 

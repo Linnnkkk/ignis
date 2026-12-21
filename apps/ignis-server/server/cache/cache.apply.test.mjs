@@ -152,6 +152,21 @@ describe("mutation types", () => {
     expect(Object.keys(entry.dirMtimes)).toEqual([""]);
   });
 
+  it("refreshes a logical timestamp after a move outside the embedded server", async () => {
+    const { localTimes } = require("@ignis/server-core");
+    vi.spyOn(localTimes, "enabled").mockReturnValue(true);
+    vi.spyOn(localTimes, "visible").mockImplementation((p, s) =>
+      p === path.join(vaultDir, "a.md") ? 123 : s.mtimeMs,
+    );
+    seed("a.md", "a");
+    const entry = await build();
+    expect(entry.response.tree["a.md"].mtime).toBe(123);
+    const dest = path.join(vaultDir, "b.md");
+    fs.renameSync(path.join(vaultDir, "a.md"), dest);
+    await apply({ type: "rename", path: "a.md", toPath: "b.md" });
+    expect(entry.response.tree["b.md"].mtime).toBe(fs.statSync(dest).mtimeMs);
+  });
+
   it("moves a renamed file", async () => {
     seed("a.md", "a");
 
