@@ -23896,6 +23896,175 @@ var require_write_coalescer = __commonJS({
   }
 });
 
+// packages/server-core/src/local-times.js
+var require_local_times = __commonJS({
+  "packages/server-core/src/local-times.js"(exports2, module2) {
+    var fs2 = require("node:fs");
+    var path2 = require("node:path");
+    var crypto = require("node:crypto");
+    function fingerprint(s) {
+      return [s.ino, s.birthtimeMs, s.ctimeMs, s.mtimeMs, s.size].join(":");
+    }
+    function sameFileAcrossRename(a, b) {
+      return a.ino > 0 && a.ino === b.ino && a.dev === b.dev && a.birthtimeMs === b.birthtimeMs && a.size === b.size && a.mtimeMs === b.mtimeMs;
+    }
+    function createLocalTimes(root, io = fs2.promises) {
+      const dir = root && path2.join(root, "vt-times-v1");
+      const key = (p) => crypto.createHash("sha256").update(path2.resolve(p)).digest("hex");
+      let known;
+      const cache = /* @__PURE__ */ new Map();
+      function catalog() {
+        if (!known) {
+          try {
+            known = new Set(fs2.readdirSync(dir));
+          } catch (err) {
+            if (err.code !== "ENOENT")
+              return null;
+            known = /* @__PURE__ */ new Set();
+          }
+        }
+        return known;
+      }
+      function lookup(p, stat) {
+        if (!dir || !p || !stat.isFile() || stat.dev == null || stat.ino == null)
+          return;
+        const id = key(p);
+        if (catalog()?.has(id) === false)
+          return;
+        let record = cache.get(id);
+        if (!record) {
+          try {
+            record = JSON.parse(fs2.readFileSync(path2.join(dir, id), "utf8"));
+          } catch {
+            return;
+          }
+          if (cache.size >= 32768)
+            cache.clear();
+          cache.set(id, record);
+        }
+        if (record?.physical === fingerprint(stat) && Number.isSafeInteger(record.logical) && record.logical >= 0) {
+          return record.logical;
+        }
+      }
+      function visible(p, stat) {
+        return lookup(p, stat) ?? stat.mtimeMs;
+      }
+      async function forget(p) {
+        if (!dir)
+          return;
+        const id = key(p);
+        if (catalog()?.has(id) === false)
+          return;
+        cache.delete(id);
+        known?.delete(id);
+        await io.unlink(path2.join(dir, id)).catch((err) => {
+          if (err.code !== "ENOENT")
+            console.warn("[mtime] record cleanup failed");
+        });
+      }
+      async function save(p, stat, logical) {
+        const id = key(p);
+        const dest = path2.join(dir, id);
+        const tmp = dest + "." + crypto.randomBytes(12).toString("hex") + ".tmp";
+        const record = { physical: fingerprint(stat), logical };
+        await io.mkdir(dir, { recursive: true, mode: 448 });
+        try {
+          await io.writeFile(tmp, JSON.stringify(record), { flag: "wx", mode: 384 });
+          await io.rename(tmp, dest);
+        } catch (error) {
+          await io.unlink(tmp).catch(() => {
+          });
+          throw error;
+        }
+        known?.add(id);
+        cache.delete(id);
+      }
+      async function set(p, atime, mtime) {
+        if (!Number.isFinite(atime) || !Number.isFinite(mtime)) {
+          throw Object.assign(new TypeError("Invalid times"), { code: "EINVAL" });
+        }
+        const before = dir && await io.lstat(p);
+        try {
+          await io.utimes(p, atime / 1e3, mtime / 1e3);
+        } catch (err) {
+          const logical = Math.round(mtime);
+          if (err.code !== "EPERM" || !before?.isFile() || before.dev == null || !(before.ino > 0) || mtime < 0 || !Number.isSafeInteger(logical))
+            throw err;
+          const stat2 = await io.lstat(p);
+          if (!stat2.isFile() || fingerprint(before) !== fingerprint(stat2))
+            throw err;
+          await save(p, stat2, logical);
+          return { stat: stat2, mtime: logical };
+        }
+        await forget(p);
+        const stat = await io.stat(p);
+        return { stat, mtime: stat.mtimeMs };
+      }
+      async function collect(p, records) {
+        const stat = await io.lstat(p);
+        if (stat.isDirectory()) {
+          for (const child of await io.readdir(p, { withFileTypes: true })) {
+            const full = path2.join(p, child.name);
+            if (child.isDirectory() || child.isFile() && known?.has(key(full))) {
+              await collect(full, records);
+            }
+          }
+        } else if (stat.isFile() && known?.has(key(p))) {
+          records.push({ p, stat, logical: lookup(p, stat) });
+        }
+      }
+      async function relocate(from, to, commit) {
+        if (!dir || !catalog()?.size || from === to)
+          return commit();
+        const records = [];
+        try {
+          await collect(from, records);
+        } catch {
+          console.warn("[mtime] incomplete source snapshot");
+        }
+        const result = await commit();
+        async function migrate({ p, stat, logical }) {
+          try {
+            if (to && logical !== void 0) {
+              const dest = p === from ? to : path2.join(to, path2.relative(from, p));
+              const after = await io.lstat(dest);
+              if (after.isFile() && sameFileAcrossRename(stat, after)) {
+                if (p !== from && fingerprint(stat) === fingerprint(after)) {
+                  const oldId = key(p);
+                  const newId = key(dest);
+                  await io.rename(path2.join(dir, oldId), path2.join(dir, newId));
+                  known.delete(oldId);
+                  known.add(newId);
+                  cache.delete(oldId);
+                  cache.delete(newId);
+                  return;
+                }
+                await save(dest, after, logical);
+              }
+            }
+          } catch {
+            console.warn("[mtime] using disk time at destination");
+          }
+          await forget(p);
+        }
+        const pending = records.values();
+        async function worker() {
+          for (const record of pending)
+            await migrate(record);
+        }
+        await Promise.all(Array.from({ length: Math.min(8, records.length) }, worker));
+        return result;
+      }
+      function tracked(p) {
+        return !!dir && !!catalog()?.has(key(p));
+      }
+      return { set, visible, forget, relocate, tracked, enabled: () => !!dir };
+    }
+    var localTimes = createLocalTimes(process.env.VITREUS_STATUS_FILE && process.env.DATA_ROOT);
+    module2.exports = { createLocalTimes, localTimes };
+  }
+});
+
 // node_modules/picomatch/lib/constants.js
 var require_constants = __commonJS({
   "node_modules/picomatch/lib/constants.js"(exports2, module2) {
@@ -30283,8 +30452,8 @@ var require_path_utils = __commonJS({
 // packages/server-core/src/file-times.js
 var require_file_times = __commonJS({
   "packages/server-core/src/file-times.js"(exports2, module2) {
-    function creationTime(stat) {
-      return stat.birthtimeMs > 0 ? Math.min(stat.birthtimeMs, stat.mtimeMs) : stat.mtimeMs;
+    function creationTime(stat, mtime = stat.mtimeMs) {
+      return stat.birthtimeMs > 0 ? Math.min(stat.birthtimeMs, mtime) : mtime;
     }
     module2.exports = { creationTime };
   }
@@ -30293,6 +30462,7 @@ var require_file_times = __commonJS({
 // packages/server-core/src/watcher.js
 var require_watcher = __commonJS({
   "packages/server-core/src/watcher.js"(exports2, module2) {
+    var { localTimes } = require_local_times();
     var chokidar = require_chokidar();
     var path2 = require("path");
     var ignore = require_ignore();
@@ -30405,10 +30575,11 @@ var require_watcher = __commonJS({
         const rel = toVaultRel(path2.relative(vaultPath, fullPath));
         const event = { type, path: rel };
         if (stat) {
+          const mtime = localTimes.visible(fullPath, stat);
           event.stat = {
             size: stat.size,
-            mtime: stat.mtimeMs,
-            ctime: creationTime(stat)
+            mtime,
+            ctime: creationTime(stat, mtime)
           };
         }
         for (const fn of entry.listeners) {
@@ -34617,6 +34788,7 @@ var require_src2 = __commonJS({
     var { sanitizeError } = require_errors();
     var { creationTime } = require_file_times();
     module2.exports = {
+      localTimes: require_local_times().localTimes,
       writeCoalescer: writeCoalescer2,
       watcher: watcher2,
       setupWebSocket: setupWebSocket2,
@@ -43729,18 +43901,19 @@ var require_tree_ops = __commonJS({
   "apps/ignis-server/server/cache/tree-ops.js"(exports2, module2) {
     var fs2 = require_vault_fs();
     var fsp = fs2.promises;
-    var { fromVaultRel, creationTime } = require_src2();
-    function fileNode(s) {
+    var { fromVaultRel, creationTime, localTimes } = require_src2();
+    function fileNode(s, absPath) {
+      const mtime = localTimes.visible(absPath, s);
       return {
         type: "file",
         size: s.size,
-        mtime: s.mtimeMs,
-        ctime: creationTime(s)
+        mtime,
+        ctime: creationTime(s, mtime)
         // Obsidian ctime is creation time, not POSIX inode ctime.
       };
     }
     async function statFileNode(absPath) {
-      return fileNode(await fsp.stat(absPath));
+      return fileNode(await fsp.stat(absPath), absPath);
     }
     async function statDirMtime(absPath) {
       try {
@@ -43825,12 +43998,14 @@ var require_tree_ops = __commonJS({
           throw new Error(`rename of an unrecorded directory: ${from}`);
         }
         const added = await addMissingParentDirs(vaultPath, entry, to);
-        const stored = setNode(tree, to, fileNode(s));
+        const stored = setNode(tree, to, fileNode(s, fromVaultRel(vaultPath, to)));
         return added || stored;
       }
       sweepPrefix(entry, to);
+      const refresh = localTimes.enabled() && !entry.response.vault?.remote;
       for (const key of moved) {
-        tree[to + key.slice(from.length)] = tree[key];
+        const dest = to + key.slice(from.length);
+        tree[dest] = refresh && tree[key].type === "file" ? await statFileNode(fromVaultRel(vaultPath, dest)) : tree[key];
         delete tree[key];
       }
       for (const key of movedDirs) {
@@ -44445,7 +44620,7 @@ var require_crawl = __commonJS({
                   ctime: s ? creationTime(s) : Date.now()
                 };
               } else {
-                tree[relPath] = fileNode(await fsp.stat(full));
+                tree[relPath] = fileNode(await fsp.stat(full), full);
               }
             } catch {
               tree[relPath] = { type: "file" };
@@ -71429,6 +71604,7 @@ var require_fs = __commonJS({
     var archiver = require_archiver();
     var config2 = require_config();
     var {
+      localTimes,
       writeCoalescer: writeCoalescer2,
       watcher: watcher2,
       encodeContentDispositionFilename,
@@ -71603,11 +71779,12 @@ var require_fs = __commonJS({
           return;
         }
         const stat = await fs2.promises.stat(resolved);
+        const mtime = localTimes.visible(resolved, stat);
         res.json({
           type: stat.isDirectory() ? "directory" : "file",
           size: stat.size,
-          mtime: stat.mtimeMs,
-          ctime: creationTime(stat)
+          mtime,
+          ctime: creationTime(stat, mtime)
         });
       } catch (e) {
         res.status(e.code === "ENOENT" ? 404 : 500).json(sanitizeError(e));
@@ -71734,7 +71911,11 @@ var require_fs = __commonJS({
           clearTimeout(upload.timer);
           const stat = await fs2.promises.stat(resolved);
           applyToTree(req, { type: "modified", path: toRelative(req._vaultRoot, resolved) });
-          return res.json({ ok: true, mtime: stat.mtimeMs, size: stat.size });
+          const reply = { ok: true, mtime: stat.mtimeMs, size: stat.size };
+          if (!backendForPath(resolved) && localTimes.tracked(resolved)) {
+            reply.ctime = creationTime(stat);
+          }
+          return res.json(reply);
         }
         return res.status(400).json({ error: "Invalid upload action" });
       } catch (e) {
@@ -71774,11 +71955,17 @@ var require_fs = __commonJS({
           if (req.body.base64) {
             data = Buffer.from(req.body.content, "base64");
           }
-          return writeCoalesced(resolved, data, encoding);
+          const written = await writeCoalesced(resolved, data, encoding);
+          if (!backendForPath(resolved) && localTimes.tracked(resolved)) {
+            const stat = await fs2.promises.stat(resolved).catch(() => null);
+            if (stat)
+              return { ...written, ctime: creationTime(stat, written.mtime) };
+          }
+          return written;
         });
         const rel = toRelative(req._vaultRoot, resolved);
         const buffered = getPending(resolved) !== null;
-        res.json({ ok: true, mtime: result.mtime, size: result.size });
+        res.json({ ok: true, mtime: result.mtime, size: result.size, ctime: result.ctime });
         applyToTree(
           req,
           buffered ? bufferedWriteEvent(resolved, rel, result) : { type: "modified", path: rel }
@@ -71835,9 +72022,10 @@ var require_fs = __commonJS({
       }
       try {
         await flushPendingSubtree(oldResolved);
+        const commit = () => fs2.promises.rename(oldResolved, newResolved);
         await supersedePending(
           newResolved,
-          () => fs2.promises.rename(oldResolved, newResolved)
+          () => backendForPath(oldResolved) || backendForPath(newResolved) ? commit() : localTimes.relocate(oldResolved, newResolved, commit)
         );
         res.json({ ok: true });
         applyToTree(
@@ -71895,6 +72083,9 @@ var require_fs = __commonJS({
             () => fs2.promises.unlink(resolved).catch((e) => {
               if (e.code !== "ENOENT")
                 throw e;
+            }).then(() => {
+              if (!backendForPath(resolved))
+                return localTimes.forget(resolved);
             })
           )
         );
@@ -71939,7 +72130,7 @@ var require_fs = __commonJS({
         await flushPendingSubtree(resolved);
         await supersedePendingSubtree(resolved, async () => {
           await realFs.promises.mkdir(path2.dirname(target), { recursive: true });
-          await realFs.promises.rename(resolved, target);
+          await localTimes.relocate(resolved, null, () => realFs.promises.rename(resolved, target));
         });
         res.json({ ok: true });
         applyToTree(req, { type: "deleted", path: rel });
@@ -71999,7 +72190,8 @@ var require_fs = __commonJS({
       }
       try {
         const recursive = req.query.recursive === "true";
-        const remove = () => fs2.promises.rm(resolved, { recursive });
+        const commit = () => fs2.promises.rm(resolved, { recursive });
+        const remove = () => backendForPath(resolved) ? commit() : localTimes.relocate(resolved, null, commit);
         if (recursive) {
           await supersedePendingSubtree(resolved, remove);
         } else {
@@ -72054,21 +72246,18 @@ var require_fs = __commonJS({
           applyToTree(req, { type: "modified", path: toRelative(req._vaultRoot, resolved), stat: times2 });
           return;
         }
-        await flushPending(resolved);
-        await fs2.promises.utimes(
-          resolved,
-          req.body.atime / 1e3,
-          req.body.mtime / 1e3
-        );
-        const stat = await fs2.promises.stat(resolved);
+        const { stat, mtime } = await queuePathMutation(resolved, "utimes", async () => {
+          await flushPending(resolved);
+          return localTimes.set(resolved, req.body.atime, req.body.mtime);
+        });
         if (stat.isDirectory()) {
           res.json({ type: "directory" });
           return;
         }
         const times = {
           size: stat.size,
-          mtime: stat.mtimeMs,
-          ctime: creationTime(stat)
+          mtime,
+          ctime: creationTime(stat, mtime)
         };
         res.json({ type: "file", ...times });
         applyToTree(req, {
@@ -73352,6 +73541,14 @@ var require_relay = __commonJS({
       }
       return null;
     }
+    function isHeadResponse(res) {
+      return res.req.method === "HEAD";
+    }
+    function headObjectLength(res) {
+      const length = res.headers["content-length"];
+      const isSize = isHeadResponse(res) && res.statusCode === 200 && /^\d+$/.test(length) && Number.isSafeInteger(Number(length));
+      return isSize ? length : null;
+    }
     function relayedHeaders(res) {
       const skipHeaders = /* @__PURE__ */ new Set([
         "content-encoding",
@@ -73364,6 +73561,10 @@ var require_relay = __commonJS({
         if (!skipHeaders.has(key.toLowerCase())) {
           headers[key] = val;
         }
+      }
+      const objectLength = headObjectLength(res);
+      if (objectLength !== null) {
+        headers["content-length"] = objectLength;
       }
       return headers;
     }
@@ -73434,7 +73635,7 @@ var require_relay = __commonJS({
         idleTimeoutMs
       });
       const declaredLength = Number(upstream.headers["content-length"]);
-      if (Number.isFinite(declaredLength) && declaredLength > MAX_RESPONSE_BYTES) {
+      if (!isHeadResponse(upstream) && Number.isFinite(declaredLength) && declaredLength > MAX_RESPONSE_BYTES) {
         upstream.destroy();
         throw upstreamTooLarge();
       }
