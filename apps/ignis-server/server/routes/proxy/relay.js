@@ -284,6 +284,23 @@ function createBodyDecompressor(res) {
   return null;
 }
 
+function isHeadResponse(res) {
+  return res.req.method === "HEAD";
+}
+
+// A HEAD response has no body, so its Content-Length is the object's size, which S3 clients read.
+// An error response's length describes the error page instead.
+function headObjectLength(res) {
+  const length = res.headers["content-length"];
+  const isSize =
+    isHeadResponse(res) &&
+    res.statusCode === 200 &&
+    /^\d+$/.test(length) &&
+    Number.isSafeInteger(Number(length));
+
+  return isSize ? length : null;
+}
+
 function relayedHeaders(res) {
   // Strip hop-by-hop and encoding headers; the body is already decompressed.
   const skipHeaders = new Set([
@@ -298,6 +315,12 @@ function relayedHeaders(res) {
     if (!skipHeaders.has(key.toLowerCase())) {
       headers[key] = val;
     }
+  }
+
+  const objectLength = headObjectLength(res);
+
+  if (objectLength !== null) {
+    headers["content-length"] = objectLength;
   }
 
   return headers;
@@ -384,7 +407,11 @@ async function relayOnce({
   });
   const declaredLength = Number(upstream.headers["content-length"]);
 
-  if (Number.isFinite(declaredLength) && declaredLength > MAX_RESPONSE_BYTES) {
+  if (
+    !isHeadResponse(upstream) &&
+    Number.isFinite(declaredLength) &&
+    declaredLength > MAX_RESPONSE_BYTES
+  ) {
     upstream.destroy();
     throw upstreamTooLarge();
   }
