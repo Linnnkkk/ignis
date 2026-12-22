@@ -2,10 +2,11 @@ const fs = require("node:fs");
 const path = require("node:path");
 const crypto = require("node:crypto");
 
-// Keep Vitreus records private and compatible with the original on-device
-// prototype. ctimeMs here is inode change time, not Obsidian's creation time.
+// ctimeMs here is inode change time, not Obsidian's creation time.
+// The device number is left out: HarmonyOS mounts the shared folder (sharefs) under
+// an anonymous one that changes on reboot, which would discard every record.
 function fingerprint(s) {
-  return [s.dev, s.ino, s.birthtimeMs, s.ctimeMs, s.mtimeMs, s.size].join(":");
+  return [s.ino, s.birthtimeMs, s.ctimeMs, s.mtimeMs, s.size].join(":");
 }
 
 function sameFileAcrossRename(a, b) {

@@ -35,6 +35,16 @@ test("cold reads preserve requested mtime until a same-size edit", async () => {
   expect(times.visible(p, changed)).toBe(changed.mtimeMs);
 });
 
+test("a record survives a reboot that renumbers the shared folder's device", async () => {
+  const { root, p, times } = fixture();
+  await times.set(p, target, target);
+  const stat = fs.statSync(p);
+  stat.dev += 4;
+  expect(createLocalTimes(root).visible(p, stat)).toBe(target);
+  stat.ino += 1;
+  expect(createLocalTimes(root).visible(p, stat)).toBe(stat.mtimeMs);
+});
+
 test("native success clears an earlier record", async () => {
   const { root, p, times } = fixture();
   await times.set(p, target, target);
